@@ -584,6 +584,7 @@ async fn aborted_task_stream_round_trips_over_flight_with_and_without_cause()
             cause: CommonErrorCause::Python(PythonErrorCause {
                 summary: "ValueError: bad row".to_string(),
                 traceback: None,
+                failure_kind: None,
             }),
         }),
     ] {
@@ -657,6 +658,7 @@ async fn oversized_aborted_cause_does_not_overflow_flight_or_break_concurrent_st
                                 "Traceback:\n{}_END",
                                 "B".repeat(1_200_000)
                             )]),
+                            failure_kind: None,
                         }),
                     };
                     let err = TaskStreamError::aborted(Some(huge));
@@ -697,6 +699,7 @@ async fn oversized_aborted_cause_does_not_overflow_flight_or_break_concurrent_st
                         cause: CommonErrorCause::Python(PythonErrorCause {
                             summary: format!("ValueError: {}", "C".repeat(32 * 1024)),
                             traceback: None,
+                            failure_kind: None,
                         }),
                     };
                     let err = TaskStreamError::aborted(Some(medium));
@@ -710,6 +713,7 @@ async fn oversized_aborted_cause_does_not_overflow_flight_or_break_concurrent_st
                                 "TB_HEAD:{}:TB_TAIL\n",
                                 "\0".repeat(100_000)
                             )]),
+                            failure_kind: None,
                         }),
                     };
                     let err = TaskStreamError::aborted(Some(pathological));
@@ -762,7 +766,10 @@ async fn oversized_aborted_cause_does_not_overflow_flight_or_break_concurrent_st
     let mut oversized = client.fetch_task_streams(key_for(1), s).await?;
     match oversized.next().await {
         Some(Err(TaskStreamError::Aborted(StreamAbortedError(Some(RemoteError {
-            cause: CommonErrorCause::Python(PythonErrorCause { summary, traceback }),
+            cause:
+                CommonErrorCause::Python(PythonErrorCause {
+                    summary, traceback, ..
+                }),
         }))))) => {
             assert!(summary.starts_with("ValueError: HEAD_"));
             assert!(summary.ends_with("_TAIL"));
@@ -781,7 +788,10 @@ async fn oversized_aborted_cause_does_not_overflow_flight_or_break_concurrent_st
     let mut pathological = client.fetch_task_streams(key_for(4), s).await?;
     match pathological.next().await {
         Some(Err(TaskStreamError::Aborted(StreamAbortedError(Some(RemoteError {
-            cause: CommonErrorCause::Python(PythonErrorCause { summary, traceback }),
+            cause:
+                CommonErrorCause::Python(PythonErrorCause {
+                    summary, traceback, ..
+                }),
         }))))) => {
             assert!(summary.starts_with("HEAD_NUL:"));
             assert!(summary.contains("\n[truncated]\n"));
@@ -1191,6 +1201,7 @@ async fn flight_do_get_preserves_remote_error_cause_and_keeps_non_stream_status_
                     "File \"udf.py\", line 1".into(),
                     "ZeroDivisionError: division by zero".into(),
                 ]),
+                failure_kind: None,
             }),
         ),
         (3, CommonErrorCause::InvalidArgument("bad partition".into())),
@@ -1250,6 +1261,7 @@ async fn flight_do_get_preserves_remote_error_cause_and_keeps_non_stream_status_
                 CommonErrorCause::Python(PythonErrorCause {
                     summary,
                     traceback: Some(frames),
+                    ..
                 }),
             ) => {
                 assert_eq!(summary, "ZeroDivisionError: division by zero");
@@ -1395,6 +1407,7 @@ async fn flight_do_get_and_stream_trailers_bound_huge_error_causes_and_keep_conn
         CommonErrorCause::Python(PythonErrorCause {
             summary: format!("HEAD_PY_🚀\n{}\nTAIL_PY_🎯", "🦀".repeat(300_000)),
             traceback: Some(frames),
+            failure_kind: None,
         })
     };
     let huge_python_nul = || {
@@ -1404,6 +1417,7 @@ async fn flight_do_get_and_stream_trailers_bound_huge_error_causes_and_keep_conn
                 "FRAME_HEAD:{}:FRAME_TAIL\n",
                 "\0".repeat(1024 * 1024)
             )]),
+            failure_kind: None,
         })
     };
     let huge_commit_unknown = || {
@@ -1474,6 +1488,7 @@ async fn flight_do_get_and_stream_trailers_bound_huge_error_causes_and_keep_conn
         let CommonErrorCause::Python(PythonErrorCause {
             summary,
             traceback: Some(frames),
+            ..
         }) = cause
         else {
             return Err(format!("expected Python cause, got {cause:?}").into());
@@ -1515,6 +1530,7 @@ async fn flight_do_get_and_stream_trailers_bound_huge_error_causes_and_keep_conn
         CommonErrorCause::Python(PythonErrorCause {
             summary,
             traceback: Some(frames),
+            ..
         }) if summary.starts_with("HEAD_NUL:")
             && summary.contains("\n[truncated]\n")
             && summary.ends_with(":TAIL_NUL")
@@ -1641,6 +1657,7 @@ async fn flight_do_get_on_unfetched_failed_task_channel_returns_bounded_cause_wi
                 format!("  File \"udf.py\", line 1: {}\n", "z".repeat(600 * 1024)),
                 "RuntimeError: boom\n".to_string(),
             ]),
+            failure_kind: None,
         });
         manager.register_task(local_task_key(1), 1);
         manager.fail_task_if_pending(&local_task_key(1), huge_python);
@@ -1700,6 +1717,7 @@ async fn flight_do_get_on_unfetched_failed_task_channel_returns_bounded_cause_wi
         CommonErrorCause::Python(PythonErrorCause {
             summary,
             traceback: Some(frames),
+            ..
         }) if summary.starts_with("PY_HEAD:")
             && summary.contains("\n[truncated]\n")
             && summary.ends_with(":PY_TAIL")

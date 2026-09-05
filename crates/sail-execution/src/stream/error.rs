@@ -189,7 +189,9 @@ fn raw_cause_exceeds(mut cause: &CommonErrorCause, mut limit: usize) -> bool {
             | CommonErrorCause::DeltaTable(x)
             | CommonErrorCause::CommitStateUnknown(x)
             | CommonErrorCause::CommitRequiresReplanning(x) => return x.len() > limit,
-            CommonErrorCause::Python(PythonErrorCause { summary, traceback }) => {
+            CommonErrorCause::Python(PythonErrorCause {
+                summary, traceback, ..
+            }) => {
                 if summary.len() > limit {
                     return true;
                 }
@@ -381,11 +383,16 @@ fn truncate_leaf_cause(cause: &CommonErrorCause, budget: usize) -> CommonErrorCa
         CommonErrorCause::NotImplemented(x) => CommonErrorCause::NotImplemented(truncate(x)),
         CommonErrorCause::InvalidArgument(x) => CommonErrorCause::InvalidArgument(truncate(x)),
         CommonErrorCause::Io(x) => CommonErrorCause::Io(truncate(x)),
-        CommonErrorCause::Python(PythonErrorCause { summary, traceback }) => {
+        CommonErrorCause::Python(PythonErrorCause {
+            summary,
+            traceback,
+            failure_kind,
+        }) => {
             let Some(frames) = traceback.as_ref().filter(|frames| !frames.is_empty()) else {
                 return CommonErrorCause::Python(PythonErrorCause {
                     summary: truncate_head_tail(summary, budget),
                     traceback: traceback.clone(),
+                    failure_kind: *failure_kind,
                 });
             };
             let summary_truncated = truncate_head_tail(summary, budget / 4);
@@ -395,11 +402,13 @@ fn truncate_leaf_cause(cause: &CommonErrorCause, budget: usize) -> CommonErrorCa
                 CommonErrorCause::Python(PythonErrorCause {
                     summary: truncate_head_tail(summary, budget),
                     traceback: None,
+                    failure_kind: *failure_kind,
                 })
             } else {
                 CommonErrorCause::Python(PythonErrorCause {
                     summary: summary_truncated,
                     traceback: Some(truncated_frames),
+                    failure_kind: *failure_kind,
                 })
             }
         }
@@ -689,6 +698,8 @@ impl From<TaskStreamError> for CommonErrorCause {
 
 #[cfg(test)]
 mod tests {
+    use sail_common_datafusion::error::PythonFailureKind;
+
     use super::*;
     use crate::error::ExecutionError;
     use crate::rpc::CLIENT_MAX_HEADER_LIST_SIZE;
@@ -809,6 +820,7 @@ mod tests {
                 "Traceback (most recent call last):\n".to_string(),
                 format!("ValueError: HEAD_{}_TAIL\n", "B".repeat(1_200_000)),
             ]),
+            failure_kind: None,
         });
         let status = Status::from(TaskStreamError::aborted(Some(RemoteError {
             cause: huge_python,
@@ -817,7 +829,10 @@ mod tests {
         let _ = assert_bounded_and_decode(&status)?;
         match TaskStreamError::from(status) {
             TaskStreamError::Aborted(StreamAbortedError(Some(RemoteError {
-                cause: CommonErrorCause::Python(PythonErrorCause { summary, traceback }),
+                cause:
+                    CommonErrorCause::Python(PythonErrorCause {
+                        summary, traceback, ..
+                    }),
             }))) => {
                 assert!(summary.starts_with("ValueError: HEAD_"));
                 assert!(summary.ends_with("_TAIL"));
@@ -835,6 +850,7 @@ mod tests {
         let pathological = CommonErrorCause::Python(PythonErrorCause {
             summary: format!("HEAD_NUL:{}:TAIL_NUL", "\0".repeat(100_000)),
             traceback: Some(vec![format!("TB_HEAD:{}:TB_TAIL\n", "\0".repeat(100_000))]),
+            failure_kind: None,
         });
         let status = Status::from(TaskStreamError::aborted(Some(RemoteError {
             cause: pathological,
@@ -844,7 +860,10 @@ mod tests {
         let _ = assert_bounded_and_decode(&status)?;
         match TaskStreamError::from(status) {
             TaskStreamError::Aborted(StreamAbortedError(Some(RemoteError {
-                cause: CommonErrorCause::Python(PythonErrorCause { summary, traceback }),
+                cause:
+                    CommonErrorCause::Python(PythonErrorCause {
+                        summary, traceback, ..
+                    }),
             }))) => {
                 assert!(summary.starts_with("HEAD_NUL:"));
                 assert!(summary.contains(TRUNCATED_MARKER));
@@ -901,6 +920,7 @@ mod tests {
         let pathological = TaskStreamError::from(CommonErrorCause::Python(PythonErrorCause {
             summary: "\0".repeat(100_000),
             traceback: Some(vec!["\0".repeat(100_000)]),
+            failure_kind: None,
         }));
         let status = Status::from(pathological);
         assert_eq!(status.code(), Code::Internal);
@@ -924,6 +944,7 @@ mod tests {
                 "Traceback (most recent call last):\n".into(),
                 "ValueError: bad value\n".into(),
             ]),
+            failure_kind: None,
         });
         let status = TaskStreamError::status_from_cause(&cause);
         let decoded = assert_bounded_and_decode(&status)?;
@@ -932,6 +953,7 @@ mod tests {
             CommonErrorCause::Python(PythonErrorCause {
                 summary,
                 traceback: Some(frames),
+                ..
             }) if summary == "ValueError: bad value"
                 && frames
                     == [
@@ -943,6 +965,31 @@ mod tests {
     }
 
     #[test]
+    fn huge_python_cause_keeps_its_failure_kind() -> TestResult {
+        for (traceback, kind) in [
+            (None, PythonFailureKind::Terminal),
+            (
+                Some(vec!["x".repeat(2 * MAX_STATUS_CAUSE_JSON_BYTES)]),
+                PythonFailureKind::Transient,
+            ),
+        ] {
+            let status =
+                TaskStreamError::status_from_cause(&CommonErrorCause::Python(PythonErrorCause {
+                    summary: "y".repeat(2 * MAX_STATUS_CAUSE_JSON_BYTES),
+                    traceback,
+                    failure_kind: Some(kind),
+                }));
+            let decoded = assert_bounded_and_decode(&status)?;
+            assert!(matches!(
+                decoded,
+                CommonErrorCause::Python(PythonErrorCause { summary, failure_kind, .. })
+                    if summary.contains(TRUNCATED_MARKER) && failure_kind == Some(kind)
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn huge_python_causes_are_bounded_and_preserve_head_and_tail() -> TestResult {
         // 1. Huge multibyte UTF-8 summary with no traceback.
         let huge_utf8 = format!("HEAD_🚀\n{}\nTAIL_🎯", "🦀".repeat(300_000));
@@ -950,6 +997,7 @@ mod tests {
             TaskStreamError::status_from_cause(&CommonErrorCause::Python(PythonErrorCause {
                 summary: huge_utf8,
                 traceback: None,
+                failure_kind: None,
             }));
         let decoded = assert_bounded_and_decode(&status)?;
         assert!(matches!(
@@ -957,6 +1005,7 @@ mod tests {
             CommonErrorCause::Python(PythonErrorCause {
                 summary,
                 traceback: None,
+                ..
             }) if summary.starts_with("HEAD_🚀\n")
                 && summary.contains(TRUNCATED_MARKER)
                 && summary.ends_with("\nTAIL_🎯")
@@ -973,11 +1022,13 @@ mod tests {
             TaskStreamError::status_from_cause(&CommonErrorCause::Python(PythonErrorCause {
                 summary: "ValueError: final python failure".into(),
                 traceback: Some(frames),
+                failure_kind: None,
             }));
         let decoded = assert_bounded_and_decode(&status)?;
         let CommonErrorCause::Python(PythonErrorCause {
             summary,
             traceback: Some(decoded_frames),
+            ..
         }) = decoded
         else {
             return Err("expected Python cause with traceback".into());
@@ -999,6 +1050,7 @@ mod tests {
             TaskStreamError::status_from_cause(&CommonErrorCause::Python(PythonErrorCause {
                 summary: "RuntimeError".into(),
                 traceback: Some(vec![huge_frame]),
+                failure_kind: None,
             }));
         let decoded = assert_bounded_and_decode(&status)?;
         assert!(matches!(
@@ -1022,6 +1074,7 @@ mod tests {
             TaskStreamError::status_from_cause(&CommonErrorCause::Python(PythonErrorCause {
                 summary: nul_summary,
                 traceback: Some(vec![nul_frame]),
+                failure_kind: None,
             }));
         let decoded = assert_bounded_and_decode(&status)?;
         assert!(matches!(
@@ -1029,6 +1082,7 @@ mod tests {
             CommonErrorCause::Python(PythonErrorCause {
                 summary,
                 traceback: Some(frames),
+                ..
             }) if summary.starts_with("HEAD_NUL:")
                 && summary.contains(TRUNCATED_MARKER)
                 && summary.ends_with(":TAIL_NUL")
@@ -1043,6 +1097,7 @@ mod tests {
             TaskStreamError::status_from_cause(&CommonErrorCause::Python(PythonErrorCause {
                 summary: "empty frames".into(),
                 traceback: Some(vec![String::new(); 50_000]),
+                failure_kind: None,
             }));
         let decoded = assert_bounded_and_decode(&status)?;
         assert!(matches!(
@@ -1050,6 +1105,7 @@ mod tests {
             CommonErrorCause::Python(PythonErrorCause {
                 summary,
                 traceback: Some(_),
+                ..
             }) if summary == "empty frames"
         ));
 
@@ -1092,6 +1148,7 @@ mod tests {
             CommonErrorCause::NonRetryable(Box::new(CommonErrorCause::Python(PythonErrorCause {
                 summary: format!("HEAD_NR:{}:TAIL_NR", "\0".repeat(100_000)),
                 traceback: Some(vec![format!("TB_NR:{}:END_NR\n", "\0".repeat(100_000))]),
+                failure_kind: None,
             })));
         let status = TaskStreamError::status_from_cause(&non_retryable_python);
         assert_eq!(status.code(), Code::Internal);
@@ -1102,7 +1159,7 @@ mod tests {
             CommonErrorCause::NonRetryable(inner)
                 if matches!(
                     inner.as_ref(),
-                    CommonErrorCause::Python(PythonErrorCause { summary, traceback: Some(frames) })
+                    CommonErrorCause::Python(PythonErrorCause { summary, traceback: Some(frames), .. })
                         if summary.starts_with("HEAD_NR:")
                             && summary.ends_with(":TAIL_NR")
                             && frames.len() == 1
@@ -1283,10 +1340,13 @@ mod tests {
                 "Traceback (most recent call last):\n".into(),
                 "ValueError: something broke\n".into(),
             ]),
+            failure_kind: None,
         });
         for budget in [0usize, 1, 2, 3, 4, 8, 16] {
             let truncated = truncate_cause(&cause, budget);
-            let CommonErrorCause::Python(PythonErrorCause { summary, traceback }) = truncated
+            let CommonErrorCause::Python(PythonErrorCause {
+                summary, traceback, ..
+            }) = truncated
             else {
                 return Err("expected Python cause".into());
             };
@@ -1309,9 +1369,13 @@ mod tests {
         let huge_empty_tb = CommonErrorCause::Python(PythonErrorCause {
             summary: format!("HEAD_E:{}:TAIL_E", "a".repeat(1024 * 1024)),
             traceback: Some(Vec::new()),
+            failure_kind: None,
         });
         let bounded = TaskStreamError::bound_cause(huge_empty_tb);
-        let CommonErrorCause::Python(PythonErrorCause { summary, traceback }) = bounded else {
+        let CommonErrorCause::Python(PythonErrorCause {
+            summary, traceback, ..
+        }) = bounded
+        else {
             return Err("expected Python cause".into());
         };
         assert_eq!(traceback, Some(Vec::new()));
@@ -1361,6 +1425,7 @@ mod tests {
                 format!("  File \"udf.py\", line 1: {}\n", "y".repeat(512 * 1024)),
                 "ValueError: boom\n".into(),
             ]),
+            failure_kind: None,
         });
         let bounded = TaskStreamError::bound_cause(huge);
         let bounded_json = serde_json::to_string(&bounded)?;
@@ -1456,6 +1521,7 @@ mod tests {
         let cause = CommonErrorCause::Python(PythonErrorCause {
             summary: "ValueError: deep failure".into(),
             traceback: Some(frames),
+            failure_kind: None,
         });
 
         let status = TaskStreamError::status_from_cause(&cause);
@@ -1470,6 +1536,7 @@ mod tests {
         let CommonErrorCause::Python(PythonErrorCause {
             summary,
             traceback: Some(tb),
+            ..
         }) = bounded
         else {
             return Err("expected Python cause with traceback".into());
