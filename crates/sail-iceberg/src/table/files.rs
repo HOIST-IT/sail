@@ -45,6 +45,17 @@ impl EntrySelection {
         }
     }
 
+    pub(crate) fn all() -> Self {
+        Self {
+            statuses: vec![
+                ManifestStatus::Added,
+                ManifestStatus::Existing,
+                ManifestStatus::Deleted,
+            ],
+            content: None,
+        }
+    }
+
     pub(crate) fn matches(&self, entry: &ManifestEntry) -> bool {
         self.statuses.contains(&entry.status)
             && self

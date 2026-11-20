@@ -133,7 +133,7 @@ def test_iceberg_load_invalid_identifier_does_not_fall_back_to_path(spark):
 @pytest.mark.parametrize(
     ("relation", "message"),
     [
-        ("entries", "Iceberg metadata table 'entries' is recognized but not implemented"),
+        ("position_deletes", "Iceberg metadata table 'position_deletes' is recognized but not implemented"),
         ("all_files", "Iceberg metadata table 'all_files' is recognized but not implemented"),
         ("unknown_relation", r"(?i)(not found|table_or_view_not_found)"),
     ],
