@@ -16,8 +16,9 @@ use crate::spec::{
     ManifestStatus, TableMetadata,
 };
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
 pub(crate) enum SnapshotScope {
+    #[default]
     Current,
     Snapshot(i64),
     All,
