@@ -324,26 +324,19 @@ impl PlanResolver<'_> {
             .get_database_by_qualifier(qualifier)
             .await?
             .location;
-        // FIXME: Avoid reusing a renamed table's directory when recreating its
-        // old name, while preserving the default location naming scheme.
-        let (base, suffix) = match &location {
-            Some(loc) => (
-                loc.trim_end_matches(object_store::path::DELIMITER),
-                String::new(),
-            ),
-            None => (
-                self.config
-                    .default_warehouse_directory
-                    .trim_end_matches(object_store::path::DELIMITER),
-                format!("-{}", uuid::Uuid::new_v4()),
-            ),
-        };
+        let base = location
+            .as_deref()
+            .unwrap_or(&self.config.default_warehouse_directory)
+            .trim_end_matches(object_store::path::DELIMITER);
+        // A renamed table retains its location, and a catalog may delete a dropped
+        // table's location in the background, so every table created under a name
+        // gets a directory of its own, even when the database has a location.
         Ok(format!(
-            "{}{}{}{}",
+            "{}{}{}-{}",
             base,
             object_store::path::DELIMITER,
             name,
-            suffix,
+            uuid::Uuid::new_v4(),
         ))
     }
 
@@ -812,4 +805,71 @@ fn extract_sort_int_arg(args: &[spec::Expr], index: usize, description: &str) ->
         )));
     }
     Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use datafusion::execution::SessionStateBuilder;
+    use datafusion::prelude::SessionContext;
+    use sail_catalog::manager::{CatalogManager, CatalogManagerOptions};
+    use sail_catalog::provider::{CatalogProvider, CreateDatabaseOptions};
+    use sail_catalog_memory::MemoryCatalogProvider;
+    use sail_common::spec;
+
+    use crate::config::PlanConfig;
+    use crate::error::PlanResult;
+    use crate::resolver::PlanResolver;
+
+    #[tokio::test]
+    async fn test_default_table_location_is_new_for_each_table_under_a_database_location()
+    -> PlanResult<()> {
+        let catalog_manager = CatalogManager::try_new(CatalogManagerOptions {
+            catalogs: HashMap::from([(
+                "sail".to_string(),
+                Arc::new(MemoryCatalogProvider::new(
+                    "sail".to_string(),
+                    vec![Arc::from("default")].try_into()?,
+                    None,
+                )) as Arc<dyn CatalogProvider>,
+            )]),
+            default_catalog: "sail".to_string(),
+            default_database: vec!["default".to_string()],
+            global_temporary_database: vec!["global_temp".to_string()],
+        })?;
+        catalog_manager
+            .create_database(
+                &["db"],
+                CreateDatabaseOptions {
+                    comment: None,
+                    location: Some("s3://bucket/db/".to_string()),
+                    if_not_exists: false,
+                    properties: vec![],
+                },
+            )
+            .await?;
+        let mut state = SessionStateBuilder::new().build();
+        state.config_mut().set_extension(Arc::new(catalog_manager));
+        let ctx = SessionContext::new_with_state(state);
+        let resolver = PlanResolver::new(&ctx, Arc::new(PlanConfig::new()?));
+        let table = spec::ObjectName::from(["db", "events"]);
+
+        // A table dropped with PURGE is deleted by its location in the background,
+        // so a table created again under the same name must not share that location.
+        let first = resolver.resolve_default_table_location(&table).await?;
+        let second = resolver.resolve_default_table_location(&table).await?;
+
+        assert_ne!(first, second);
+        for location in [&first, &second] {
+            assert!(
+                location
+                    .strip_prefix("s3://bucket/db/events-")
+                    .is_some_and(|suffix| uuid::Uuid::parse_str(suffix).is_ok()),
+                "unexpected default table location: {location}"
+            );
+        }
+        Ok(())
+    }
 }
