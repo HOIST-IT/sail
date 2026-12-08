@@ -1394,6 +1394,8 @@ message IcebergCommitExecNode {
   optional int64 caller_expected_snapshot_id = 16;
   // Whether a commit with an expected snapshot that changes no data publishes an empty snapshot.
   bool publish_empty_snapshot = 17;
+  // The statement the commit belongs to, the same for every attempt of the commit task.
+  optional string commit_id = 18;
 }
 
 message IcebergOverwriteFilter {

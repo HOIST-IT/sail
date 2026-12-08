@@ -25,6 +25,9 @@ pub struct IcebergCommitInfo {
     pub table_properties: Vec<(String, String)>,
     #[serde(default)]
     pub snapshot_properties: BTreeMap<String, String>,
+    /// The statement whose commit publishes the snapshot, so a retried commit can find it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_id: Option<String>,
     pub lakehouse_table: Option<LakehouseExecutionContext>,
     #[serde(default)]
     pub dynamic_partition_overwrite: bool,

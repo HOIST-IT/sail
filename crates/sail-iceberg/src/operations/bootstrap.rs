@@ -228,6 +228,7 @@ pub(crate) async fn prepare_bootstrap_snapshot_for_commit(
         snapshot_producer = snapshot_producer
             .mark_dynamic_partition_overwrite(commit_info.dynamic_partition_overwrite)
             .with_snapshot_properties(commit_info.snapshot_properties.clone())
+            .with_commit_id(commit_info.commit_id.clone())
             .with_action_summary_properties(
                 commit_info
                     .action_summary
@@ -321,6 +322,7 @@ pub async fn bootstrap_new_table_with_style(
     .with_bootstrap(true)
     .mark_dynamic_partition_overwrite(commit_info.dynamic_partition_overwrite)
     .with_snapshot_properties(commit_info.snapshot_properties.clone())
+    .with_commit_id(commit_info.commit_id.clone())
     .with_action_summary_properties(
         commit_info
             .action_summary
@@ -896,6 +898,7 @@ mod tests {
                 action_summary: None,
                 table_properties: vec![("format-version".to_string(), "2".to_string())],
                 snapshot_properties: Default::default(),
+                commit_id: None,
                 lakehouse_table: None,
                 snapshot_update_kind: crate::operations::SnapshotUpdateKind::FastAppend,
                 commit_target: Default::default(),
@@ -990,6 +993,7 @@ mod tests {
                     action_summary: None,
                     table_properties: vec![],
                     snapshot_properties: Default::default(),
+                    commit_id: None,
                     lakehouse_table: None,
                     snapshot_update_kind: crate::operations::SnapshotUpdateKind::FastAppend,
                     commit_target: Default::default(),
@@ -1118,6 +1122,7 @@ mod tests {
                     ),
                 ],
                 snapshot_properties: Default::default(),
+                commit_id: None,
                 lakehouse_table: None,
                 snapshot_update_kind: crate::operations::SnapshotUpdateKind::FastAppend,
                 commit_target: Default::default(),

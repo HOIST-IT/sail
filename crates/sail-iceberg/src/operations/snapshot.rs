@@ -443,6 +443,8 @@ pub struct SnapshotProducer<'a> {
     added_data_sequence_number: Option<i64>,
     pub dynamic_partition_overwrite: bool,
     pub snapshot_properties: BTreeMap<String, String>,
+    /// The statement whose commit publishes the snapshot, recorded in its summary.
+    commit_id: Option<String>,
     action_summary_properties: crate::operation_metrics::ActionSummaryProperties,
     commit_target: crate::wap::SnapshotCommitTarget,
     target_branch_exists: bool,
@@ -611,6 +613,7 @@ impl<'a> SnapshotProducer<'a> {
             added_data_sequence_number: None,
             dynamic_partition_overwrite: false,
             snapshot_properties: BTreeMap::new(),
+            commit_id: None,
             action_summary_properties: Default::default(),
             commit_target: crate::wap::SnapshotCommitTarget::default(),
             target_branch_exists: true,
@@ -639,6 +642,11 @@ impl<'a> SnapshotProducer<'a> {
 
     pub fn with_snapshot_properties(mut self, properties: BTreeMap<String, String>) -> Self {
         self.snapshot_properties = properties;
+        self
+    }
+
+    pub(crate) fn with_commit_id(mut self, commit_id: Option<String>) -> Self {
+        self.commit_id = commit_id;
         self
     }
 
@@ -1131,6 +1139,9 @@ impl<'a> SnapshotProducer<'a> {
         summary
             .additional_properties
             .extend(self.snapshot_properties.clone());
+        if let Some(commit_id) = &self.commit_id {
+            summary = summary.with_property(summary_properties::COMMIT_ID, commit_id);
+        }
         if self.dynamic_partition_overwrite {
             summary = summary.with_property(summary_properties::REPLACE_PARTITIONS, "true");
         }

@@ -2156,6 +2156,7 @@ mod tests {
                     .await?;
                 let commit = IcebergCommitInfo {
                     snapshot_properties: Default::default(),
+                    commit_id: None,
                     table_uri: url.to_string(),
                     row_count: 1,
                     dynamic_partition_overwrite: false,
@@ -2426,6 +2427,7 @@ mod tests {
             let new_file = write_row(&store, "replacement", 2, 2).await?;
             let append = IcebergCommitInfo {
                 snapshot_properties: Default::default(),
+                commit_id: None,
                 table_uri: url.to_string(),
                 row_count: 1,
                 dynamic_partition_overwrite: false,
@@ -2767,6 +2769,7 @@ mod tests {
         let commit1 = IcebergCommitInfo {
             commit_target: Default::default(),
             snapshot_properties: Default::default(),
+            commit_id: None,
             table_uri: url.to_string(),
             row_count: 0,
             dynamic_partition_overwrite: false,

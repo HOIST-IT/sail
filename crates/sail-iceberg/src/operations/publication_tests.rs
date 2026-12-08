@@ -102,6 +102,7 @@ async fn data_file(
 fn commit(url: &Url, file: DataFile) -> IcebergCommitInfo {
     IcebergCommitInfo {
         snapshot_properties: Default::default(),
+        commit_id: None,
         table_uri: url.to_string(),
         row_count: 1,
         dynamic_partition_overwrite: false,

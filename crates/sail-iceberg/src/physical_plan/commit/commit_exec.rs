@@ -167,6 +167,21 @@ fn empty_commit_is_controlled(
             ))
 }
 
+/// The snapshot that the commit with `commit_id` published, if the table metadata has one.
+fn snapshot_published_by(table_meta: &TableMetadata, commit_id: &str) -> Option<i64> {
+    table_meta
+        .snapshots
+        .iter()
+        .find(|snapshot| {
+            snapshot
+                .summary()
+                .additional_properties
+                .get(crate::spec::snapshots::summary::COMMIT_ID)
+                .is_some_and(|id| id == commit_id)
+        })
+        .map(|snapshot| snapshot.snapshot_id())
+}
+
 fn empty_rewrite_is_noop(
     snapshot_update_kind: SnapshotUpdateKind,
     dynamic_partition_overwrite: bool,
@@ -195,6 +210,11 @@ pub struct IcebergCommitExec {
     dynamic_partition_overwrite: bool,
     overwrite_filter: Option<OverwriteFilter>,
     output: CommitOutput,
+    /// Made when the node is planned and kept by every copy and decoding of it, so every
+    /// attempt of the commit task of a statement carries the same ID and no other commit does.
+    /// A procedure that builds its commit while it runs gets a new ID per attempt and relies on
+    /// its expected snapshot instead.
+    commit_id: String,
     cache: Arc<PlanProperties>,
 }
 
@@ -230,8 +250,18 @@ impl IcebergCommitExec {
             dynamic_partition_overwrite: false,
             overwrite_filter: None,
             output: CommitOutput::Command(CommandOutput::Count),
+            commit_id: uuid::Uuid::new_v4().to_string(),
             cache,
         }
+    }
+
+    pub fn with_commit_id(mut self, commit_id: String) -> Self {
+        self.commit_id = commit_id;
+        self
+    }
+
+    pub fn commit_id(&self) -> &str {
+        &self.commit_id
     }
 
     pub fn with_commit_target(mut self, commit_target: SnapshotCommitTarget) -> Self {
@@ -785,7 +815,8 @@ impl ExecutionPlan for IcebergCommitExec {
         .with_table_replacement(self.table_replacement.clone())
         .with_removed_data_file_paths(self.removed_data_file_paths.clone())
         .with_dynamic_partition_overwrite(self.dynamic_partition_overwrite)
-        .with_overwrite_filter(self.overwrite_filter.clone());
+        .with_overwrite_filter(self.overwrite_filter.clone())
+        .with_commit_id(self.commit_id.clone());
         if let CommitOutput::Command(output) = &self.output {
             commit = commit.with_output(*output);
         }
@@ -843,6 +874,7 @@ impl ExecutionPlan for IcebergCommitExec {
         let dynamic_partition_overwrite = self.dynamic_partition_overwrite;
         let overwrite_filter = self.overwrite_filter.clone();
         let output = self.output.clone();
+        let commit_id = self.commit_id.clone();
         let schema = self.schema();
         let future = async move {
             let object_store = get_object_store_from_context(&context, &table_url)?;
@@ -905,6 +937,7 @@ impl ExecutionPlan for IcebergCommitExec {
                 requirements: commit_meta.requirements,
                 table_properties: commit_meta.table_properties,
                 snapshot_properties: commit_meta.snapshot_properties,
+                commit_id: Some(commit_id.clone()),
                 lakehouse_table: commit_meta.lakehouse_table.or(lakehouse_table),
                 snapshot_update_kind,
                 commit_target: commit_target.clone(),
@@ -1129,6 +1162,24 @@ impl ExecutionPlan for IcebergCommitExec {
                 .await?;
                 let mut table_meta = TableMetadata::from_json(&bytes)
                     .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                // A retry of the commit task runs the commit of this statement again. When an
+                // earlier attempt published, such as one cancelled while its metadata write was
+                // in flight or one whose task failed afterwards, publishing again would add its
+                // rows a second time. The files that this attempt's writers wrote stay
+                // unreferenced.
+                if let Some(snapshot_id) = snapshot_published_by(&table_meta, &commit_id) {
+                    log::warn!(
+                        "Iceberg commit {commit_id} was already published as snapshot \
+                         {snapshot_id} by an earlier attempt; this attempt publishes nothing"
+                    );
+                    return commit_output_batch(
+                        schema,
+                        &output,
+                        commit_info.row_count,
+                        added_data_files_count,
+                        0,
+                    );
+                }
                 let retry_policy = CommitRetryPolicy::from_properties(&table_meta.properties);
                 let base_codec = BaseMetadataCodec::capture(Some(&table_meta))?;
                 Self::validate_requirements(Some(&table_meta), &commit_info.requirements)?;
@@ -1317,6 +1368,7 @@ impl ExecutionPlan for IcebergCommitExec {
                         Some(manifest_meta),
                     )
                     .with_snapshot_properties(commit_info.snapshot_properties.clone())
+                    .with_commit_id(commit_info.commit_id.clone())
                     .with_action_summary_properties(
                         commit_info
                             .action_summary
@@ -2524,18 +2576,19 @@ mod tests {
                     .await
                     .expect("publication errors must retain possibly committed task files");
 
-                let error = commit
+                // The replay finds its commit published before it checks the stale snapshot.
+                let batches = commit
                     .execute(0, context.task_ctx())
                     .expect("replayed attempt")
                     .try_collect::<Vec<_>>()
                     .await
-                    .expect_err("replayed overwrite has a stale snapshot");
-                assert!(error.to_string().contains("expected snapshot None"));
+                    .expect("replayed overwrite finds its published commit");
+                assert_eq!(batches[0].num_rows(), 1);
                 store_ctx
                     .prefixed
                     .head(&task_path)
                     .await
-                    .expect("a rejected retry must retain the published task file");
+                    .expect("a replayed attempt must retain the published task file");
                 let store: Arc<dyn ObjectStore> = memory;
                 let location = crate::table::find_latest_metadata_file(&store, &table_url)
                     .await
@@ -3262,6 +3315,49 @@ mod tests {
                 .await
                 .expect("the overwrite publishes an empty append");
             assert_empty_append(&table, planned_id).await;
+        });
+    }
+
+    #[test]
+    fn a_retried_commit_publishes_once() {
+        futures::executor::block_on(async {
+            let table = MemoryTable::create("retried-commit").await;
+            // The first commit bootstraps the first snapshot, the second builds on it.
+            for path in ["data/a.parquet", "data/b.parquet"] {
+                let commit = table.commit(Some(path), SnapshotUpdateKind::FastAppend);
+                let commit_id = commit.commit_id().to_string();
+                table.run(commit).await.expect("first attempt");
+                let published = table.metadata().await;
+                let summary = published
+                    .current_snapshot()
+                    .expect("current snapshot")
+                    .summary();
+                assert_eq!(
+                    summary
+                        .additional_properties
+                        .get(crate::spec::snapshots::summary::COMMIT_ID),
+                    Some(&commit_id)
+                );
+
+                // Every attempt of the same commit task decodes the same commit ID.
+                let batches = table
+                    .run(
+                        table
+                            .commit(Some("data/retry.parquet"), SnapshotUpdateKind::FastAppend)
+                            .with_commit_id(commit_id),
+                    )
+                    .await
+                    .expect("retried attempt");
+                assert_eq!(batches[0].num_rows(), 1);
+                assert_eq!(table.metadata().await.snapshots, published.snapshots);
+            }
+            // Running a statement again plans another commit, which publishes.
+            let before = table.metadata().await.snapshots.len();
+            table
+                .run(table.commit(Some("data/a.parquet"), SnapshotUpdateKind::FastAppend))
+                .await
+                .expect("another statement");
+            assert_eq!(table.metadata().await.snapshots.len(), before + 1);
         });
     }
 }
