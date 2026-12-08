@@ -3142,6 +3142,19 @@ mod tests {
             )
         }
 
+        /// The commit of a write that creates the table, which carries its schema.
+        fn creating_commit(&self, path: &str) -> IcebergCommitExec {
+            let output = self.writer_output(Some(path), &[], |meta| {
+                meta.schema = Some(Self::schema());
+            });
+            IcebergCommitExec::new(
+                output,
+                self.url.clone(),
+                None,
+                SnapshotUpdateKind::FastAppend,
+            )
+        }
+
         async fn run(&self, commit: IcebergCommitExec) -> Result<Vec<RecordBatch>> {
             commit
                 .execute(0, self.context.task_ctx())?
@@ -3448,6 +3461,35 @@ mod tests {
                 .expect("an empty fenced append publishes");
             let parent = appended.expect("current snapshot");
             assert_empty_append(&table, parent).await;
+        });
+    }
+
+    #[test]
+    fn a_retried_commit_that_created_its_table_publishes_once() {
+        futures::executor::block_on(async {
+            let table = MemoryTable::location("retried-creating-commit");
+            let commit = table.creating_commit("data/a.parquet");
+            let commit_id = commit.commit_id().to_string();
+            table.run(commit).await.expect("first attempt");
+            let published = table.metadata().await;
+            assert_eq!(published.snapshots.len(), 1);
+            assert_eq!(
+                published.snapshots[0]
+                    .summary()
+                    .additional_properties
+                    .get(crate::spec::snapshots::summary::COMMIT_ID),
+                Some(&commit_id)
+            );
+
+            table
+                .run(
+                    table
+                        .creating_commit("data/retry.parquet")
+                        .with_commit_id(commit_id),
+                )
+                .await
+                .expect("retried attempt");
+            assert_eq!(table.metadata().await.snapshots, published.snapshots);
         });
     }
 }
