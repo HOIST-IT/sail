@@ -73,6 +73,17 @@ SELECT * FROM metrics WHERE year > 2024;
 
 :::
 
+## Dynamic Partition Overwrite
+
+For the `metrics` table from the SQL example, replace only the partitions present in the input:
+
+```python
+replacement = spark.createDataFrame([(2025, 3.0)], "year INT, value FLOAT")
+replacement.writeTo("metrics").overwritePartitions()
+```
+
+The 2024 partition remains unchanged. For path-based writes, use `.mode("overwrite").option("partitionOverwriteMode", "dynamic")`. Do not combine dynamic partition overwrite with `replaceWhere` or `overwriteSchema`.
+
 ## Schema Evolution
 
 Delta Lake checks incoming data against the table schema. To add fields during an append or overwrite, set `mergeSchema` to `true`. For the `users` table from the basic Python example, the following append adds an `age` column:
@@ -161,6 +172,62 @@ SELECT * FROM users TIMESTAMP AS OF '2025-01-02T03:04:05.678';
 ```
 
 Choose a version or timestamp from the retained table history.
+
+## Retrying a Batch Write
+
+Give each writer a stable application ID and each batch an increasing version. Retry the same batch with the same pair:
+
+```python
+spark.range(3).write.format("delta").mode("append").options(
+    txnAppId="daily-import", txnVersion=1
+).save("file:///tmp/sail/daily_import")
+```
+
+While the table retains this transaction, repeating the example leaves three rows. Use version 2 for the next batch.
+
+## Change Data Feed
+
+Enable CDF when creating a table to include its initial writes in the change feed:
+
+```python
+cdf_path = "file:///tmp/sail/cdf_example"
+spark.range(3).write.format("delta").option(
+    "delta.enableChangeDataFeed", "true"
+).save(cdf_path)
+
+changes = (
+    spark.read.format("delta")
+    .option("readChangeFeed", "true")
+    .option("startingVersion", 0)
+    .load(cdf_path)
+)
+changes.show()
+```
+
+The output includes the table columns plus `_change_type`, `_commit_version`, and `_commit_timestamp`. This is a batch read. Enabling CDF on an existing table records only subsequent changes. Select a range for which CDF was enabled and the log and data files are still available.
+
+Read the same changes in SQL by passing the path and an inclusive version range:
+
+```sql
+SELECT id, _change_type, _commit_version
+FROM table_changes_by_path('file:///tmp/sail/cdf_example', 0, 0)
+ORDER BY id;
+```
+
+For a registered table, pass its catalog name as a string to `table_changes`.
+
+## Inspection and Maintenance
+
+Inspect the SQL `users` table and compact its current files:
+
+```sql
+DESCRIBE DETAIL users;
+DESCRIBE HISTORY users LIMIT 10;
+OPTIMIZE users;
+VACUUM users DRY RUN;
+```
+
+`VACUUM ... DRY RUN` lists eligible files without deleting them. Review the results and retention requirements before running `VACUUM users`. Time travel and CDF reads can no longer use historical files after they are deleted. `OPTIMIZE` supports compaction. The `ZORDER` and `FULL` options are unsupported.
 
 ## Column Mapping
 

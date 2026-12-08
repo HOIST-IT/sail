@@ -1,17 +1,20 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use datafusion::catalog::Session;
 use datafusion_common::Result;
 use sail_common_datafusion::datasource::OptionLayer;
 
 use crate::listing::source::{FormatFactory, ListingDataSource};
 
-// Some of the code in the `read` and `write` modules is adapted from the DataFusion `ArrowFormat` implementation.
-// [CREDIT]: https://github.com/apache/datafusion/blob/53.1.0/datafusion/datasource-arrow/src/file_format.rs
+// Some of the Arrow implementation is adapted from DataFusion's `ArrowFormat` and `ArrowSource`.
 
 mod read;
+mod source;
 mod write;
 
 pub use read::ArrowReadFormat;
-pub use write::ArrowWriteFormat;
+pub use source::ArrowSource;
+pub use write::{ArrowSink, ArrowWriteFormat};
 
 pub type ArrowDataSource = ListingDataSource<ArrowFormatFactory>;
 
@@ -27,7 +30,7 @@ impl FormatFactory for ArrowFormatFactory {
     }
 
     fn read(_ctx: &dyn Session, _options: Vec<OptionLayer>) -> Result<Self::Read> {
-        Ok(ArrowReadFormat)
+        Ok(ArrowReadFormat::default())
     }
 
     fn write(_ctx: &dyn Session, _options: Vec<OptionLayer>) -> Result<Self::Write> {

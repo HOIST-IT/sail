@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use std::sync::Arc;
 
 use async_recursion::async_recursion;
@@ -19,10 +21,29 @@ impl PlanResolver<'_> {
     #[async_recursion]
     pub(super) async fn resolve_command_with_relations(
         &self,
-        root: spec::CommandPlan,
+        mut root: spec::CommandPlan,
         references: Vec<spec::QueryPlan>,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
+        // A temporary view resolves the references with its query, so that it reads their
+        // tables again at each read as it reads its own tables. A view over a data source has
+        // no query that reads them.
+        if let spec::CommandNode::CreateTemporaryView { definition, .. } = &mut root.node
+            && !matches!(
+                definition.input.node,
+                spec::QueryNode::Read {
+                    read_type: spec::ReadType::DataSource(_),
+                    ..
+                }
+            )
+        {
+            let input = definition.input.clone();
+            *definition.input = spec::QueryPlan::new(spec::QueryNode::WithRelations {
+                root: input,
+                references,
+            });
+            return self.resolve_command_plan(root, state).await;
+        }
         let mut scope = state.enter_with_relations_scope();
         let state = scope.state();
         // Enter a CTE scope so that DataFrame aliases registered below do not leak
@@ -54,12 +75,9 @@ impl PlanResolver<'_> {
             let plan_id = ref_plan
                 .plan_id
                 .ok_or_else(|| PlanError::invalid("subquery reference missing plan_id"))?;
-            if state.insert_subquery_reference(plan_id, ref_plan).is_some() {
-                return Err(PlanError::invalid(format!(
-                    "duplicate subquery reference for plan_id {}",
-                    plan_id
-                )));
-            }
+            // A plan can be referenced more than once, e.g. when a scalar subquery column
+            // is used twice. As in Spark, the last reference for a plan ID is used.
+            state.insert_subquery_reference(plan_id, ref_plan);
         }
         self.resolve_command_plan(root, scope.state()).await
     }

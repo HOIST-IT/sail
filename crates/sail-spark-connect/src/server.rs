@@ -1,15 +1,20 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use async_stream;
 use datafusion::prelude::SessionContext;
 use log::debug;
+use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_session::session_manager::SessionManager;
+use sail_session::shutdown;
 use tonic::codegen::tokio_stream::StreamExt;
 use tonic::{Request, Response, Status, Streaming};
 use uuid::Uuid;
 
-use crate::error::{ProtoFieldExt, SparkError, SparkResult};
+use crate::error::{InvalidHandle, ProtoFieldExt, SparkError, SparkResult};
 use crate::executor::ExecutorMetadata;
 use crate::service;
 use crate::service::ExecutePlanResponseStream;
+use crate::session::SparkSession;
 use crate::spark::connect::analyze_plan_request::Analyze;
 use crate::spark::connect::interrupt_request::{Interrupt, InterruptType};
 use crate::spark::connect::release_execute_request::{Release, ReleaseAll, ReleaseUntil};
@@ -32,6 +37,24 @@ impl SparkConnectServer {
     pub fn new(session_manager: SessionManager) -> Self {
         Self { session_manager }
     }
+
+    async fn resolve_session(
+        &self,
+        session_id: String,
+        user_context: Option<crate::spark::connect::UserContext>,
+        client_observed_server_side_session_id: Option<&str>,
+    ) -> Result<(SessionContext, String), Status> {
+        let session_id = validated_session_id(session_id)?;
+        let user_id = user_context.map(|u| u.user_id).unwrap_or_default();
+        let ctx = self
+            .session_manager
+            .get_or_create_session_context(session_id, user_id)
+            .await
+            .map_err(SparkError::from)?;
+        let server_side_session_id =
+            validated_server_session_id(&ctx, client_observed_server_side_session_id)?;
+        Ok((ctx, server_side_session_id))
+    }
 }
 
 fn is_reattachable(
@@ -45,6 +68,84 @@ fn is_reattachable(
         }
     }
     false
+}
+
+/// Streaming query control commands inspect, await, or stop running streaming queries.
+/// Keep them on the primary runtime so control operations stay responsive when compute is saturated.
+fn is_control_command(command: &crate::spark::connect::command::CommandType) -> bool {
+    use crate::spark::connect::command::CommandType;
+
+    matches!(
+        command,
+        CommandType::StreamingQueryCommand(_) | CommandType::StreamingQueryManagerCommand(_)
+    )
+}
+
+async fn handle_analyze(
+    ctx: &SessionContext,
+    analyze: Analyze,
+) -> SparkResult<Option<crate::spark::connect::analyze_plan_response::Result>> {
+    use crate::spark::connect::analyze_plan_response;
+
+    let result = match analyze {
+        Analyze::Schema(schema) => {
+            let schema = service::handle_analyze_schema(ctx, schema).await?;
+            Some(analyze_plan_response::Result::Schema(schema))
+        }
+        Analyze::Explain(explain) => {
+            let explain = service::handle_analyze_explain(ctx, explain).await?;
+            Some(analyze_plan_response::Result::Explain(explain))
+        }
+        Analyze::TreeString(tree) => {
+            let tree = service::handle_analyze_tree_string(ctx, tree).await?;
+            Some(analyze_plan_response::Result::TreeString(tree))
+        }
+        Analyze::IsLocal(local) => {
+            let local = service::handle_analyze_is_local(ctx, local).await?;
+            Some(analyze_plan_response::Result::IsLocal(local))
+        }
+        Analyze::IsStreaming(streaming) => {
+            let streaming = service::handle_analyze_is_streaming(ctx, streaming).await?;
+            Some(analyze_plan_response::Result::IsStreaming(streaming))
+        }
+        Analyze::InputFiles(input) => {
+            let input = service::handle_analyze_input_files(ctx, input).await?;
+            Some(analyze_plan_response::Result::InputFiles(input))
+        }
+        Analyze::SparkVersion(version) => {
+            let version = service::handle_analyze_spark_version(ctx, version).await?;
+            Some(analyze_plan_response::Result::SparkVersion(version))
+        }
+        Analyze::DdlParse(ddl) => {
+            let ddl = service::handle_analyze_ddl_parse(ctx, ddl).await?;
+            Some(analyze_plan_response::Result::DdlParse(ddl))
+        }
+        Analyze::SameSemantics(same) => {
+            let same = service::handle_analyze_same_semantics(ctx, same).await?;
+            Some(analyze_plan_response::Result::SameSemantics(same))
+        }
+        Analyze::SemanticHash(hash) => {
+            let hash = service::handle_analyze_semantic_hash(ctx, hash).await?;
+            Some(analyze_plan_response::Result::SemanticHash(hash))
+        }
+        Analyze::Persist(persist) => {
+            let persist = service::handle_analyze_persist(ctx, persist).await?;
+            Some(analyze_plan_response::Result::Persist(persist))
+        }
+        Analyze::Unpersist(unpersist) => {
+            let unpersist = service::handle_analyze_unpersist(ctx, unpersist).await?;
+            Some(analyze_plan_response::Result::Unpersist(unpersist))
+        }
+        Analyze::GetStorageLevel(level) => {
+            let level = service::handle_analyze_get_storage_level(ctx, level).await?;
+            Some(analyze_plan_response::Result::GetStorageLevel(level))
+        }
+        Analyze::JsonToDdl(json) => {
+            let json = service::handle_analyze_json_to_ddl(ctx, json).await?;
+            Some(analyze_plan_response::Result::JsonToDdl(json))
+        }
+    };
+    Ok(result)
 }
 
 /// Utility function to handle execution of a command by routing it to the appropriate handler.
@@ -114,7 +215,28 @@ async fn handle_command(
     }
 }
 
-// TODO: make sure that `server_side_session_id` is set properly
+fn validated_session_id(session_id: String) -> Result<String, SparkError> {
+    if session_id.len() == 36 && Uuid::try_parse(&session_id).is_ok() {
+        Ok(session_id)
+    } else {
+        Err(SparkError::InvalidHandle(session_id, InvalidHandle::Format))
+    }
+}
+
+fn validated_server_session_id(
+    ctx: &SessionContext,
+    client_observed_server_side_session_id: Option<&str>,
+) -> Result<String, SparkError> {
+    let spark = ctx.extension::<SparkSession>().map_err(SparkError::from)?;
+    match client_observed_server_side_session_id {
+        None => Ok(spark.server_session_id().to_string()),
+        Some(id) if id == spark.server_session_id() => Ok(id.to_string()),
+        _ => Err(SparkError::InvalidHandle(
+            spark.session_id().to_string(),
+            InvalidHandle::SessionChanged,
+        )),
+    }
+}
 
 #[tonic::async_trait]
 impl SparkConnectService for SparkConnectServer {
@@ -125,9 +247,7 @@ impl SparkConnectService for SparkConnectServer {
         request: Request<ExecutePlanRequest>,
     ) -> Result<Response<Self::ExecutePlanStream>, Status> {
         let request = request.into_inner();
-        debug!("{request:?}");
-        let session_id = request.session_id;
-        let user_id = request.user_context.map(|u| u.user_id).unwrap_or_default();
+        let cancellation = self.session_manager.query_cancellation();
         let metadata = ExecutorMetadata {
             operation_id: request
                 .operation_id
@@ -135,110 +255,83 @@ impl SparkConnectService for SparkConnectServer {
             tags: request.tags,
             reattachable: is_reattachable(&request.request_options),
         };
-        let ctx = self
-            .session_manager
-            .get_or_create_session_context(session_id, user_id)
-            .await
-            .map_err(SparkError::from)?;
+        let (ctx, _) = shutdown::until_shutdown(
+            cancellation,
+            self.resolve_session(
+                request.session_id,
+                request.user_context,
+                request.client_observed_server_side_session_id.as_deref(),
+            ),
+        )
+        .await?;
         let Plan { op_type: op } = request.plan.required("plan")?;
         let op = op.required("plan op")?;
         let stream = match op {
             plan::OpType::Root(relation) => {
-                service::handle_execute_relation(&ctx, relation, metadata).await?
+                self.session_manager
+                    .run_query(async move {
+                        debug!("{relation:?}");
+                        service::handle_execute_relation(&ctx, relation, metadata)
+                            .await
+                            .map_err(Status::from)
+                    })
+                    .await?
             }
             plan::OpType::Command(Command {
                 command_type: command,
             }) => {
                 let command = command.required("command")?;
-                handle_command(&ctx, command, metadata).await?
+                debug!("{command:?}");
+                let control = is_control_command(&command);
+                let run = async move {
+                    handle_command(&ctx, command, metadata)
+                        .await
+                        .map_err(Status::from)
+                };
+                if control {
+                    shutdown::until_shutdown(cancellation, run).await?
+                } else {
+                    self.session_manager.run_query(run).await?
+                }
             }
             plan::OpType::CompressedOperation(_) => {
                 return Err(Status::unimplemented("compressed operation plan"));
             }
         };
-        Ok(Response::new(stream))
+        Ok(Response::new(stream.cancel_on_shutdown(cancellation)))
     }
 
     async fn analyze_plan(
         &self,
         request: Request<AnalyzePlanRequest>,
     ) -> Result<Response<AnalyzePlanResponse>, Status> {
-        use crate::spark::connect::analyze_plan_response;
-
         let request = request.into_inner();
-        debug!("{request:?}");
-        let session_id = request.session_id.clone();
-        let user_id = request.user_context.map(|u| u.user_id).unwrap_or_default();
-        let ctx = self
-            .session_manager
-            .get_or_create_session_context(session_id, user_id)
-            .await
-            .map_err(SparkError::from)?;
+        let cancellation = self.session_manager.query_cancellation();
+        let (ctx, server_side_session_id) = shutdown::until_shutdown(
+            cancellation,
+            self.resolve_session(
+                request.session_id.clone(),
+                request.user_context,
+                request.client_observed_server_side_session_id.as_deref(),
+            ),
+        )
+        .await?;
         let analyze = request.analyze.required("analyze")?;
-        let result = match analyze {
-            Analyze::Schema(schema) => {
-                let schema = service::handle_analyze_schema(&ctx, schema).await?;
-                Some(analyze_plan_response::Result::Schema(schema))
-            }
-            Analyze::Explain(explain) => {
-                let explain = service::handle_analyze_explain(&ctx, explain).await?;
-                Some(analyze_plan_response::Result::Explain(explain))
-            }
-            Analyze::TreeString(tree) => {
-                let tree = service::handle_analyze_tree_string(&ctx, tree).await?;
-                Some(analyze_plan_response::Result::TreeString(tree))
-            }
-            Analyze::IsLocal(local) => {
-                let local = service::handle_analyze_is_local(&ctx, local).await?;
-                Some(analyze_plan_response::Result::IsLocal(local))
-            }
-            Analyze::IsStreaming(streaming) => {
-                let streaming = service::handle_analyze_is_streaming(&ctx, streaming).await?;
-                Some(analyze_plan_response::Result::IsStreaming(streaming))
-            }
-            Analyze::InputFiles(input) => {
-                let input = service::handle_analyze_input_files(&ctx, input).await?;
-                Some(analyze_plan_response::Result::InputFiles(input))
-            }
-            Analyze::SparkVersion(version) => {
-                let version = service::handle_analyze_spark_version(&ctx, version).await?;
-                Some(analyze_plan_response::Result::SparkVersion(version))
-            }
-            Analyze::DdlParse(ddl) => {
-                let ddl = service::handle_analyze_ddl_parse(&ctx, ddl).await?;
-                Some(analyze_plan_response::Result::DdlParse(ddl))
-            }
-            Analyze::SameSemantics(same) => {
-                let same = service::handle_analyze_same_semantics(&ctx, same).await?;
-                Some(analyze_plan_response::Result::SameSemantics(same))
-            }
-            Analyze::SemanticHash(hash) => {
-                let hash = service::handle_analyze_semantic_hash(&ctx, hash).await?;
-                Some(analyze_plan_response::Result::SemanticHash(hash))
-            }
-            Analyze::Persist(persist) => {
-                let persist = service::handle_analyze_persist(&ctx, persist).await?;
-                Some(analyze_plan_response::Result::Persist(persist))
-            }
-            Analyze::Unpersist(unpersist) => {
-                let unpersist = service::handle_analyze_unpersist(&ctx, unpersist).await?;
-                Some(analyze_plan_response::Result::Unpersist(unpersist))
-            }
-            Analyze::GetStorageLevel(level) => {
-                let level = service::handle_analyze_get_storage_level(&ctx, level).await?;
-                Some(analyze_plan_response::Result::GetStorageLevel(level))
-            }
-            Analyze::JsonToDdl(json) => {
-                let json = service::handle_analyze_json_to_ddl(&ctx, json).await?;
-                Some(analyze_plan_response::Result::JsonToDdl(json))
-            }
-        };
-        let response = AnalyzePlanResponse {
-            session_id: request.session_id.clone(),
-            server_side_session_id: request.session_id,
-            result,
-        };
-        debug!("{response:?}");
+        let session_id = request.session_id;
+        let response = self
+            .session_manager
+            .run_query(async move {
+                debug!("{analyze:?}");
+                let result = handle_analyze(&ctx, analyze).await?;
+                let response = AnalyzePlanResponse {
+                    session_id,
+                    server_side_session_id,
+                    result,
+                };
+                debug!("{response:?}");
+                Ok(response)
+            })
+            .await?;
         Ok(Response::new(response))
     }
 
@@ -250,13 +343,13 @@ impl SparkConnectService for SparkConnectServer {
 
         let request = request.into_inner();
         debug!("{request:?}");
-        let session_id = request.session_id.clone();
-        let user_id = request.user_context.map(|u| u.user_id).unwrap_or_default();
-        let ctx = self
-            .session_manager
-            .get_or_create_session_context(session_id, user_id)
-            .await
-            .map_err(SparkError::from)?;
+        let (ctx, _) = self
+            .resolve_session(
+                request.session_id,
+                request.user_context,
+                request.client_observed_server_side_session_id.as_deref(),
+            )
+            .await?;
         let config_request::Operation { op_type: op } = request.operation.required("operation")?;
         let op = op.required("operation type")?;
         let response = match op {
@@ -300,12 +393,13 @@ impl SparkConnectService for SparkConnectServer {
         };
         debug!("{first:?}");
         let session_id = first.session_id.clone();
-        let user_id = first.user_context.map(|u| u.user_id).unwrap_or_default();
-        let ctx = self
-            .session_manager
-            .get_or_create_session_context(session_id.clone(), user_id)
-            .await
-            .map_err(SparkError::from)?;
+        let (ctx, server_side_session_id) = self
+            .resolve_session(
+                session_id.clone(),
+                first.user_context,
+                first.client_observed_server_side_session_id.as_deref(),
+            )
+            .await?;
         let payload = first.payload;
         let stream = async_stream::try_stream! {
             if let Some(payload) = payload {
@@ -324,8 +418,8 @@ impl SparkConnectService for SparkConnectServer {
         };
         let artifacts = service::handle_add_artifacts(&ctx, stream).await?;
         let response = AddArtifactsResponse {
-            session_id: first.session_id.clone(),
-            server_side_session_id: first.session_id,
+            session_id: first.session_id,
+            server_side_session_id,
             artifacts,
         };
         debug!("{response:?}");
@@ -338,17 +432,17 @@ impl SparkConnectService for SparkConnectServer {
     ) -> Result<Response<ArtifactStatusesResponse>, Status> {
         let request = request.into_inner();
         debug!("{request:?}");
-        let session_id = request.session_id.clone();
-        let user_id = request.user_context.map(|u| u.user_id).unwrap_or_default();
-        let ctx = self
-            .session_manager
-            .get_or_create_session_context(session_id, user_id)
-            .await
-            .map_err(SparkError::from)?;
+        let (ctx, server_side_session_id) = self
+            .resolve_session(
+                request.session_id.clone(),
+                request.user_context,
+                request.client_observed_server_side_session_id.as_deref(),
+            )
+            .await?;
         let statuses = service::handle_artifact_statuses(&ctx, request.names).await?;
         let response = ArtifactStatusesResponse {
-            session_id: request.session_id.clone(),
-            server_side_session_id: request.session_id,
+            session_id: request.session_id,
+            server_side_session_id,
             statuses,
         };
         debug!("{response:?}");
@@ -361,13 +455,13 @@ impl SparkConnectService for SparkConnectServer {
     ) -> Result<Response<InterruptResponse>, Status> {
         let request = request.into_inner();
         debug!("{request:?}");
-        let session_id = request.session_id.clone();
-        let user_id = request.user_context.map(|u| u.user_id).unwrap_or_default();
-        let ctx = self
-            .session_manager
-            .get_or_create_session_context(session_id, user_id)
-            .await
-            .map_err(SparkError::from)?;
+        let (ctx, server_side_session_id) = self
+            .resolve_session(
+                request.session_id.clone(),
+                request.user_context,
+                request.client_observed_server_side_session_id.as_deref(),
+            )
+            .await?;
         let ids = match InterruptType::try_from(request.interrupt_type) {
             Ok(InterruptType::All) => Ok(service::handle_interrupt_all(&ctx).await?),
             Ok(InterruptType::Tag) => {
@@ -389,8 +483,8 @@ impl SparkConnectService for SparkConnectServer {
             )),
         };
         let response = InterruptResponse {
-            session_id: request.session_id.clone(),
-            server_side_session_id: request.session_id,
+            session_id: request.session_id,
+            server_side_session_id,
             interrupted_ids: ids?,
         };
         debug!("{response:?}");
@@ -405,17 +499,21 @@ impl SparkConnectService for SparkConnectServer {
     ) -> Result<Response<Self::ReattachExecuteStream>, Status> {
         let request = request.into_inner();
         debug!("{request:?}");
-        let session_id = request.session_id;
-        let user_id = request.user_context.map(|u| u.user_id).unwrap_or_default();
-        let ctx = self
-            .session_manager
-            .get_or_create_session_context(session_id, user_id)
-            .await
-            .map_err(SparkError::from)?;
-        let stream =
-            service::handle_reattach_execute(&ctx, request.operation_id, request.last_response_id)
+        let cancellation = self.session_manager.query_cancellation();
+        let stream = shutdown::until_shutdown(cancellation, async {
+            let (ctx, _) = self
+                .resolve_session(
+                    request.session_id,
+                    request.user_context,
+                    request.client_observed_server_side_session_id.as_deref(),
+                )
                 .await?;
-        Ok(Response::new(stream))
+            service::handle_reattach_execute(&ctx, request.operation_id, request.last_response_id)
+                .await
+                .map_err(Status::from)
+        })
+        .await?;
+        Ok(Response::new(stream.cancel_on_shutdown(cancellation)))
     }
 
     async fn release_execute(
@@ -424,21 +522,21 @@ impl SparkConnectService for SparkConnectServer {
     ) -> Result<Response<ReleaseExecuteResponse>, Status> {
         let request = request.into_inner();
         debug!("{request:?}");
-        let session_id = request.session_id.clone();
-        let user_id = request.user_context.map(|u| u.user_id).unwrap_or_default();
-        let ctx = self
-            .session_manager
-            .get_or_create_session_context(session_id, user_id)
-            .await
-            .map_err(SparkError::from)?;
+        let (ctx, server_side_session_id) = self
+            .resolve_session(
+                request.session_id.clone(),
+                request.user_context,
+                request.client_observed_server_side_session_id.as_deref(),
+            )
+            .await?;
         let response_id = match request.release.required("release")? {
             Release::ReleaseAll(ReleaseAll {}) => None,
             Release::ReleaseUntil(ReleaseUntil { response_id }) => Some(response_id),
         };
         service::handle_release_execute(&ctx, request.operation_id.clone(), response_id).await?;
         let response = ReleaseExecuteResponse {
-            session_id: request.session_id.clone(),
-            server_side_session_id: request.session_id,
+            session_id: request.session_id,
+            server_side_session_id,
             operation_id: Some(request.operation_id),
         };
         debug!("{response:?}");
@@ -454,15 +552,16 @@ impl SparkConnectService for SparkConnectServer {
         if request.allow_reconnect {
             Err(SparkError::unsupported("reconnect session"))?;
         }
-        let session_id = request.session_id.clone();
-        let _user_id = request.user_context.map(|u| u.user_id).unwrap_or_default();
-        self.session_manager
-            .delete_session(session_id)
+        let session_id = validated_session_id(request.session_id.clone())?;
+        let user_id = request.user_context.map(|u| u.user_id).unwrap_or_default();
+        let server_side_session_id = self
+            .session_manager
+            .delete_session(session_id, user_id)
             .await
             .map_err(SparkError::from)?;
         let response = ReleaseSessionResponse {
             session_id: request.session_id.clone(),
-            server_side_session_id: request.session_id,
+            server_side_session_id,
         };
         debug!("{response:?}");
         Ok(Response::new(response))

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use std::sync::Arc;
 
 use async_recursion::async_recursion;
@@ -14,6 +16,7 @@ use crate::resolver::state::PlanResolverState;
 
 mod aggregate;
 mod alias;
+mod catalog_partition;
 mod column_op;
 mod cte;
 mod dedup;
@@ -34,6 +37,7 @@ mod sample;
 mod set_op;
 mod sort;
 mod stat;
+mod temp_view;
 mod time_travel;
 mod udf;
 mod udtf;
@@ -43,6 +47,7 @@ mod with_relations;
 
 pub(super) use cte::{CteInfo, CteKind};
 pub(super) use missing_input::{MissingInputBoundaries, MissingInputResolution};
+pub(super) use temp_view::{CatalogTableOrigin, LakePathOrigin, TableOrigin};
 
 impl PlanResolver<'_> {
     /// Resolve query plan.
@@ -76,18 +81,7 @@ impl PlanResolver<'_> {
             QueryNode::Read {
                 read_type,
                 is_streaming: _,
-            } => match read_type {
-                spec::ReadType::NamedTable(table) => {
-                    self.resolve_query_read_named_table(*table, state).await?
-                }
-                spec::ReadType::Udtf(udtf) => self.resolve_query_read_udtf(*udtf, state).await?,
-                spec::ReadType::DataSource(source) => {
-                    self.resolve_query_read_data_source(*source, state).await?
-                }
-                spec::ReadType::DynamicTable(table) => {
-                    self.resolve_query_read_dynamic_table(*table, state).await?
-                }
-            },
+            } => self.resolve_query_read(read_type, state).await?,
             QueryNode::Project { input, expressions } => {
                 self.resolve_query_project(input.map(|x| *x), expressions, state)
                     .await?
@@ -134,7 +128,8 @@ impl PlanResolver<'_> {
                 self.apply_table_sample(plan, sample, state).await?
             }
             QueryNode::Deduplicate(deduplicate) => {
-                self.resolve_query_deduplicate(deduplicate, state).await?
+                self.resolve_query_deduplicate(deduplicate, plan_id.is_some(), state)
+                    .await?
             }
             QueryNode::Range(range) => self.resolve_query_range(range, state).await?,
             QueryNode::SubqueryAlias {

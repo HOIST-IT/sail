@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion_common::{DataFusionError, Result, plan_err};
@@ -6,7 +8,7 @@ use sail_common::spec::{
 };
 
 use super::operation::PreparedSnapshotOperation;
-use crate::spec::manifest_list::ManifestListWriter;
+use crate::spec::manifest_list::{ManifestListWriteContext, ManifestListWriter};
 use crate::spec::{
     FormatVersion, MAIN_BRANCH, Operation, Snapshot, SnapshotReference, SnapshotRetention, Summary,
     TableMetadata, TableRequirement, TableUpdate,
@@ -20,7 +22,7 @@ pub(super) fn prepare_reference(
     let mut prepared = PreparedSnapshotOperation {
         requirements: vec![],
         updates: vec![],
-        manifests: vec![],
+        staged_files: vec![],
         output: RecordBatch::new_empty(schema),
         changed: false,
     };
@@ -190,36 +192,44 @@ fn empty_snapshot(
 ) -> Result<Snapshot> {
     let id = crate::utils::snapshot_id::generate_unique_snapshot_id(metadata);
     let path = format!("metadata/snap-{id}-{}.avro", uuid::Uuid::new_v4());
+    let sequence_number = if metadata.format_version == FormatVersion::V1 {
+        0
+    } else {
+        metadata.last_sequence_number + 1
+    };
+    let first_row_id =
+        (metadata.format_version >= FormatVersion::V3).then_some(metadata.next_row_id.unwrap_or(0));
     let bytes = ManifestListWriter::new()
-        .to_bytes(metadata.format_version)
+        .to_bytes_with_context(ManifestListWriteContext {
+            version: metadata.format_version,
+            snapshot_id: id,
+            parent_snapshot_id: None,
+            sequence_number,
+            first_row_id,
+        })
         .map_err(DataFusionError::Execution)?;
-    prepared.manifests.push((path.clone(), bytes));
+    prepared.staged_files.push((path.clone(), bytes));
     let mut summary = Summary::new(Operation::Append);
     for key in [
-        "total-records",
-        "total-files-size",
-        "total-data-files",
-        "total-delete-files",
-        "total-position-deletes",
-        "total-equality-deletes",
+        crate::spec::snapshots::summary::TOTAL_RECORDS,
+        crate::spec::snapshots::summary::TOTAL_FILES_SIZE,
+        crate::spec::snapshots::summary::TOTAL_DATA_FILES,
+        crate::spec::snapshots::summary::TOTAL_DELETE_FILES,
+        crate::spec::snapshots::summary::TOTAL_POSITION_DELETES,
+        crate::spec::snapshots::summary::TOTAL_EQUALITY_DELETES,
     ] {
         summary.additional_properties.insert(key.into(), "0".into());
     }
     Ok(Snapshot {
         snapshot_id: id,
         parent_snapshot_id: None,
-        sequence_number: if metadata.format_version == FormatVersion::V1 {
-            0
-        } else {
-            metadata.last_sequence_number + 1
-        },
+        sequence_number,
         timestamp_ms: crate::utils::timestamp::monotonic_timestamp_ms(),
         manifest_list: format!("{}/{path}", metadata.location.trim_end_matches('/')),
         manifests: None,
         summary,
         schema_id: Some(metadata.current_schema_id),
-        first_row_id: (metadata.format_version >= FormatVersion::V3)
-            .then_some(metadata.next_row_id.unwrap_or(0)),
+        first_row_id,
         added_rows: (metadata.format_version >= FormatVersion::V3).then_some(0),
         key_id: None,
     })

@@ -1,14 +1,4 @@
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// SPDX-License-Identifier: Apache-2.0
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -584,7 +574,7 @@ impl ExecutionPlan for IcebergWriterExec {
             }
 
             let data_location = write_context.data_location()?;
-            let preserve_lineage = row_level_mode.is_some()
+            let preserve_lineage = (row_level_mode.is_some() || write_context.rewrite_lineage)
                 && write_context
                     .base_table
                     .as_ref()
@@ -643,10 +633,16 @@ impl ExecutionPlan for IcebergWriterExec {
             };
 
             let mut total_rows = 0u64;
+            let mut action_summary = write_context
+                .operation
+                .map(crate::operation_metrics::IcebergActionSummary::new);
             let mut removed_data_file_paths = BTreeSet::new();
             let mut data = stream;
             while let Some(batch_result) = data.next().await {
                 let input_batch = batch_result?;
+                if let Some(summary) = &mut action_summary {
+                    summary.add_batch(&input_batch, row_level_mode)?;
+                }
                 let batch = if let Some(merge_projection) = &merge_projection {
                     if let Some(position_deletes) = &mut position_deletes {
                         let base_table_context = base_table_context.ok_or_else(|| {
@@ -680,9 +676,11 @@ impl ExecutionPlan for IcebergWriterExec {
                 if batch_row_count == 0 {
                     continue;
                 }
-                total_rows += u64::try_from(batch_row_count).map_err(|e| {
-                    DataFusionError::Execution(format!("Row count overflow: {}", e))
-                })?;
+                total_rows = total_rows
+                    .checked_add(batch_row_count as u64)
+                    .ok_or_else(|| {
+                        datafusion_common::exec_datafusion_err!("Iceberg writer row count overflow")
+                    })?;
                 writer
                     .write(&batch)
                     .await
@@ -698,7 +696,17 @@ impl ExecutionPlan for IcebergWriterExec {
                         &table_url,
                     )?;
                     position_deletes
-                        .finish_deletion_vectors(&table_store, &data_store_ctx, &data_location)
+                        .finish_deletion_vectors(
+                            &table_store,
+                            &data_store_ctx,
+                            &data_location,
+                            context
+                                .session_config()
+                                .options()
+                                .execution
+                                .parquet
+                                .metadata_size_hint,
+                        )
                         .await?
                 } else {
                     position_deletes
@@ -713,12 +721,15 @@ impl ExecutionPlan for IcebergWriterExec {
                 table_uri: table_url.to_string(),
                 row_count: total_rows,
                 removed_data_file_paths: removed_data_file_paths.into_iter().collect(),
-                skip_empty_commit: row_level_mode == Some(RowLevelWriteMode::CopyOnWrite)
-                    || (row_level_mode == Some(RowLevelWriteMode::MergeOnRead)
-                        && base_table_context
-                            .is_some_and(|base| base.format_version == FormatVersion::V3)),
+                skip_empty_commit: action_summary.is_none()
+                    && (row_level_mode == Some(RowLevelWriteMode::CopyOnWrite)
+                        || (row_level_mode == Some(RowLevelWriteMode::MergeOnRead)
+                            && base_table_context
+                                .is_some_and(|base| base.format_version == FormatVersion::V3))),
+                action_summary,
                 requirements: write_context.requirements.clone(),
                 table_properties: options.table_properties,
+                snapshot_properties: options.snapshot_properties,
                 lakehouse_table: options.lakehouse_table,
                 schema: write_context
                     .commit_writer_schema

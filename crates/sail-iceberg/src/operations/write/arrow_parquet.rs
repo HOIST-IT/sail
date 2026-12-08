@@ -1,14 +1,4 @@
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// SPDX-License-Identifier: Apache-2.0
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -53,7 +43,10 @@ impl AsyncFileWriter for ParquetObjectSink {
             let output = self.output.as_mut().ok_or_else(|| {
                 ParquetError::General("Iceberg Parquet sink is closed".to_string())
             })?;
-            output.write_all(&bytes).await.map_err(ParquetError::from)
+            output
+                .put(bytes)
+                .await
+                .map_err(|error| ParquetError::External(Box::new(error)))
         })
     }
 
@@ -164,6 +157,10 @@ impl<W: AsyncFileWriter> ArrowParquetWriter<W> {
         self.writer
             .bytes_written()
             .saturating_add(self.writer.in_progress_size()) as u64
+    }
+
+    pub fn memory_size(&self) -> usize {
+        self.writer.memory_size()
     }
 
     pub async fn close(mut self) -> Result<(W, ParquetFileMeta), String> {

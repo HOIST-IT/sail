@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use std::fmt::Debug;
 
 use async_recursion::async_recursion;
@@ -10,7 +12,7 @@ use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
 use crate::resolver::state::PlanResolverState;
 
-mod attribute;
+pub(super) mod attribute;
 mod cast;
 mod function;
 mod grouping;
@@ -19,12 +21,13 @@ mod literal;
 mod misc;
 mod predicate;
 mod sort;
+mod struct_comparison;
 mod subquery;
 mod udf;
 mod wildcard;
 mod window;
 
-pub(super) use predicate::spark_interval_metadata_for_expression;
+pub(super) use predicate::{ansi_float_comparison_types, spark_interval_metadata_for_expression};
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct NamedExpr {
@@ -138,10 +141,10 @@ impl PlanResolver<'_> {
             Expr::Cast {
                 expr,
                 cast_to_type,
-                rename,
+                naming,
                 is_try,
             } => {
-                self.resolve_expression_cast(*expr, cast_to_type, rename, is_try, schema, state)
+                self.resolve_expression_cast(*expr, cast_to_type, naming, is_try, schema, state)
                     .await
             }
             Expr::UnresolvedRegex { col_name, plan_id } => {

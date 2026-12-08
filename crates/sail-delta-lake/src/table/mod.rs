@@ -1,22 +1,9 @@
-// https://github.com/delta-io/delta-rs/blob/5575ad16bf641420404611d65f4ad7626e9acb16/LICENSE.txt
-//
-// Copyright (2020) QP Hou and a number of other contributors.
-// Portions Copyright (2025) LakeSail, Inc.
-// Modified in 2025 by LakeSail, Inc.
-//
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
-
-// [Credit]: https://github.com/delta-io/delta-rs/blob/1f0b4d0965a85400c1effc6e9b4c7ebbb6795978/crates/core/src/table/mod.rs
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileComment: Credit: https://github.com/delta-io/delta-rs/blob/1f0b4d0965a85400c1effc6e9b4c7ebbb6795978/crates/core/src/table/mod.rs
+// SPDX-FileAttributionText: License: https://github.com/delta-io/delta-rs/blob/5575ad16bf641420404611d65f4ad7626e9acb16/LICENSE.txt
+// SPDX-FileCopyrightText: Copyright (2020) QP Hou and a number of other contributors.
+// SPDX-FileCopyrightText: Portions Copyright (2025) LakeSail, Inc.
+// SPDX-FileContributor: Modified by LakeSail, Inc. in 2025
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -35,9 +22,11 @@ use sail_common_datafusion::catalog::delta::{
     DELTA_UNITY_TABLE_ID_KEY, DELTA_UNITY_TABLE_ID_LEGACY_KEY,
 };
 use sail_common_datafusion::catalog::{
-    CommitAuthority, LakehouseExecutionContext, TableColumnStatus,
+    CommitAuthority, LakehouseExecutionContext, TableColumnStatus, identity_partition_fields,
 };
+use sail_common_datafusion::datasource::LakeSnapshotPins;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
+use sail_common_datafusion::lakesource::LakeSourceMetadata;
 use url::Url;
 
 use crate::catalog::coordinator::DeltaCatalogCommitCoordinator;
@@ -70,7 +59,7 @@ use crate::spec::{
     DeltaResult, Protocol, SaveMode, StructType, TableFeature, contains_timestampntz_arrow,
     contains_variant_arrow,
 };
-use crate::transaction::CommitBuilder;
+use crate::transaction::{CommitBuilder, CommitProperties};
 
 /// In memory representation of a Delta Table
 ///
@@ -277,10 +266,19 @@ pub async fn create_delta_source(
     schema: Option<Schema>,
     options: DeltaReadOptions,
     lakehouse_table: Option<LakehouseExecutionContext>,
+    pins: Option<&LakeSnapshotPins>,
 ) -> Result<Arc<dyn datafusion::logical_expr::TableSource>> {
     let read_options = options.clone();
-    let (snapshot, log_store, scan_config) =
-        load_delta_read_state(ctx, table_url, schema, options, false, lakehouse_table).await?;
+    let (snapshot, log_store, scan_config) = load_delta_read_state(
+        ctx,
+        table_url,
+        schema,
+        options,
+        false,
+        lakehouse_table,
+        DeltaPinAccess::read_write(pins),
+    )
+    .await?;
 
     if read_options.read_change_feed {
         return Ok(Arc::new(
@@ -306,23 +304,34 @@ pub async fn infer_delta_logical_schema(
     schema: Option<Schema>,
     options: DeltaReadOptions,
     lakehouse_table: Option<LakehouseExecutionContext>,
+    pins: Option<&LakeSnapshotPins>,
 ) -> Result<SchemaRef> {
-    let (schema, _) =
-        infer_delta_logical_metadata(ctx, table_url, schema, options, lakehouse_table).await?;
-    Ok(schema)
+    let metadata =
+        infer_delta_logical_metadata(ctx, table_url, schema, options, lakehouse_table, pins)
+            .await?;
+    Ok(metadata.schema)
 }
 
-/// Infers the Delta logical schema and table configuration for planning.
+/// Infers the Delta logical schema, partitioning, and table configuration for planning.
 pub async fn infer_delta_logical_metadata(
     ctx: &dyn Session,
     table_url: Url,
     schema: Option<Schema>,
     options: DeltaReadOptions,
     lakehouse_table: Option<LakehouseExecutionContext>,
-) -> Result<(SchemaRef, Vec<(String, String)>)> {
+    pins: Option<&LakeSnapshotPins>,
+) -> Result<LakeSourceMetadata> {
     let read_options = options.clone();
-    let (snapshot, log_store, scan_config) =
-        load_delta_read_state(ctx, table_url, schema, options, true, lakehouse_table).await?;
+    let (snapshot, log_store, scan_config) = load_delta_read_state(
+        ctx,
+        table_url,
+        schema,
+        options,
+        true,
+        lakehouse_table,
+        DeltaPinAccess::read_only(pins),
+    )
+    .await?;
 
     let schema = if read_options.read_change_feed {
         use datafusion::logical_expr::TableSource;
@@ -349,7 +358,13 @@ pub async fn infer_delta_logical_metadata(
         .iter()
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect();
-    Ok((schema, properties))
+    Ok(LakeSourceMetadata {
+        schema,
+        properties,
+        partition_by: Some(identity_partition_fields(
+            snapshot.metadata().partition_columns(),
+        )),
+    })
 }
 
 pub(crate) async fn delta_table_properties(
@@ -358,8 +373,16 @@ pub(crate) async fn delta_table_properties(
     options: DeltaReadOptions,
     lakehouse_table: Option<LakehouseExecutionContext>,
 ) -> Result<Vec<(String, String)>> {
-    let (snapshot, _, _) =
-        load_delta_read_state(ctx, table_url, None, options, true, lakehouse_table).await?;
+    let (snapshot, _, _) = load_delta_read_state(
+        ctx,
+        table_url,
+        None,
+        options,
+        true,
+        lakehouse_table,
+        DeltaPinAccess::None,
+    )
+    .await?;
     let mut properties = snapshot.metadata().configuration().clone();
     properties.remove("path");
     let protocol = snapshot.protocol();
@@ -543,7 +566,7 @@ fn catalog_managed_bootstrap_actions(
     )
     .map_err(|e| DataFusionError::External(Box::new(e)))?;
     if let Some(comment) = comment {
-        metadata = metadata.with_description(comment);
+        metadata = metadata.with_description(Some(comment));
     }
     let metadata = metadata_with_catalog_managed(metadata, &table_id);
     let operation = DeltaOperation::Create {
@@ -575,7 +598,8 @@ where
         return Ok(false);
     };
     let (actions, operation) = catalog_managed_bootstrap_actions(info, table_url)?;
-    CommitBuilder::default()
+    let commit_properties = CommitProperties::from_session_config(&ctx.session_config())?;
+    CommitBuilder::from(commit_properties)
         .with_actions(actions)
         .build(None, log_store, operation)
         .await
@@ -806,13 +830,96 @@ where
     }
 }
 
-async fn load_delta_read_state(
+/// Key for pinning one Delta Lake table snapshot per statement.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct DeltaPinKey {
+    pub table_url: Url,
+    pub catalog_managed: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum DeltaPinAccess<'a> {
+    None,
+    /// Uses an existing pin for a table already read earlier in the statement,
+    /// without inserting a write target into the pin map on a cache miss.
+    ReadOnly(&'a LakeSnapshotPins),
+    /// Reads an existing pin or records the loaded snapshot on a cache miss.
+    ReadWrite(&'a LakeSnapshotPins),
+}
+
+impl<'a> DeltaPinAccess<'a> {
+    fn read_only(pins: Option<&'a LakeSnapshotPins>) -> Self {
+        pins.map_or(Self::None, Self::ReadOnly)
+    }
+
+    fn read_write(pins: Option<&'a LakeSnapshotPins>) -> Self {
+        pins.map_or(Self::None, Self::ReadWrite)
+    }
+
+    fn pins(self) -> Option<&'a LakeSnapshotPins> {
+        match self {
+            Self::None => None,
+            Self::ReadOnly(pins) | Self::ReadWrite(pins) => Some(pins),
+        }
+    }
+
+    fn insert_on_miss(self) -> bool {
+        matches!(self, Self::ReadWrite(_))
+    }
+}
+
+pub(crate) enum PinnedSnapshotReload {
+    /// `pinned.version()` was authoritatively reloaded and matches `pinned`'s metadata and protocol.
+    Matched(Arc<DeltaSnapshot>),
+    /// `pinned.version()` still exists in the log, but its metadata or protocol no longer matches.
+    Mismatched,
+    /// `pinned.version()` is no longer authoritatively replayable from the Delta log.
+    Unavailable(DeltaTableError),
+}
+
+/// Authoritatively reloads `pinned.version()` from the Delta log without consulting `.crc`
+/// checksum fast paths and classifies whether the table's metadata and protocol still match.
+pub(crate) async fn reload_pinned_snapshot(
+    log_store: &LogStoreRef,
+    config: DeltaSnapshotConfig,
+    pinned: &DeltaSnapshot,
+) -> PinnedSnapshotReload {
+    match DeltaSnapshot::try_new_authoritative(log_store.as_ref(), config, Some(pinned.version()))
+        .await
+    {
+        Ok(snapshot)
+            if snapshot.metadata() == pinned.metadata()
+                && snapshot.protocol() == pinned.protocol() =>
+        {
+            PinnedSnapshotReload::Matched(Arc::new(snapshot))
+        }
+        Ok(_) => PinnedSnapshotReload::Mismatched,
+        Err(err) => PinnedSnapshotReload::Unavailable(err),
+    }
+}
+
+pub(crate) fn pinned_version_unavailable_error(
+    table_url: &Url,
+    version: i64,
+    cause: Option<&DeltaTableError>,
+) -> DataFusionError {
+    let cause = cause.map(|e| format!(" ({e})")).unwrap_or_default();
+    DataFusionError::Plan(format!(
+        "The Delta Lake table at {table_url} was replaced by another table, \
+        or no longer has the version {version} that the statement read \
+        earlier, while the statement was planned{cause}. Run the statement \
+        again."
+    ))
+}
+
+pub(crate) async fn load_delta_read_state(
     ctx: &dyn Session,
     table_url: Url,
     schema: Option<Schema>,
     options: DeltaReadOptions,
     metadata_only: bool,
     lakehouse_table: Option<LakehouseExecutionContext>,
+    pin_access: DeltaPinAccess<'_>,
 ) -> Result<(Arc<DeltaSnapshot>, LogStoreRef, DeltaScanConfig)> {
     let reads_catalog_table = lakehouse_table.is_some();
     let url = ListingTableUrl::try_new(table_url.clone(), None)?;
@@ -821,28 +928,90 @@ async fn load_delta_read_state(
     let log_store =
         create_logstore_with_object_store(object_store, table_url.clone(), storage_config)?;
 
-    let catalog_managed_commits = match catalog_managed_commit_context(lakehouse_table.as_ref()) {
-        Some(lakehouse_table) => {
-            load_catalog_managed_commits_for_snapshot(
-                &ctx,
-                lakehouse_table,
-                &table_url,
-                log_store.clone(),
-                options.version_as_of,
-            )
-            .await?
-        }
-        None => None,
-    };
-
+    let managed_commit_context = catalog_managed_commit_context(lakehouse_table.as_ref());
+    let catalog_managed = managed_commit_context.is_some();
     let mut table_config = delta_read_snapshot_config(metadata_only, &options);
-    table_config.catalog_managed_commits = catalog_managed_commits;
-    let mut deltalake_table = DeltaTable::new(log_store.clone(), table_config);
+    let require_files = table_config.require_files;
 
-    // Load the table state according to the provided time travel options.
-    load_table_by_options(&mut deltalake_table, &options).await?;
-
-    let snapshot = deltalake_table.snapshot()?.clone();
+    // The reads of a table in a statement read the snapshot that the first of them read,
+    // unless they travel in time or read changes. A read that needs the files of the
+    // snapshot loads them for the version of a snapshot that was read without them.
+    let pins = pin_access.pins().filter(|_| {
+        options.version_as_of.is_none()
+            && options.timestamp_as_of.is_none()
+            && !options.read_change_feed
+    });
+    let pin_key = pins.map(|_| DeltaPinKey {
+        table_url: table_url.clone(),
+        catalog_managed,
+    });
+    let pinned = match (pins, &pin_key) {
+        (Some(pins), Some(pin_key)) => pins.get::<DeltaPinKey, DeltaSnapshot>(pin_key)?,
+        _ => None,
+    };
+    let snapshot = match pinned {
+        Some(pinned) if pinned.load_config().require_files || !require_files => pinned,
+        pinned => {
+            // The commits that the catalog ratified. A read with the files of a snapshot that
+            // an earlier read read without them loads the version with the commits of that
+            // snapshot, without asking the catalog again.
+            if let Some(context) = managed_commit_context {
+                table_config.catalog_managed_commits = match &pinned {
+                    Some(pinned) => pinned.load_config().catalog_managed_commits.clone(),
+                    None => {
+                        load_catalog_managed_commits_for_snapshot(
+                            &ctx,
+                            context,
+                            &table_url,
+                            log_store.clone(),
+                            options.version_as_of,
+                        )
+                        .await?
+                    }
+                };
+            }
+            let will_pin = pin_access.insert_on_miss() && pins.is_some();
+            let snapshot = match pinned {
+                // The read loads the files of the version that the statement read.
+                Some(pinned) => {
+                    match reload_pinned_snapshot(&log_store, table_config, &pinned).await {
+                        PinnedSnapshotReload::Matched(snapshot) => snapshot,
+                        PinnedSnapshotReload::Mismatched => {
+                            return Err(pinned_version_unavailable_error(
+                                &table_url,
+                                pinned.version(),
+                                None,
+                            ));
+                        }
+                        PinnedSnapshotReload::Unavailable(err) => {
+                            return Err(pinned_version_unavailable_error(
+                                &table_url,
+                                pinned.version(),
+                                Some(&err),
+                            ));
+                        }
+                    }
+                }
+                // Any snapshot inserted into `LakeSnapshotPins` must be loaded authoritatively
+                // from the Delta log (never via `.crc` checksum fast paths) so subsequent
+                // `reload_pinned_snapshot` calls always compare authoritative metadata/protocol.
+                None if will_pin => Arc::new(
+                    DeltaSnapshot::try_new_authoritative(log_store.as_ref(), table_config, None)
+                        .await?,
+                ),
+                // Load the table state according to the provided time travel options.
+                None => {
+                    let mut deltalake_table = DeltaTable::new(log_store.clone(), table_config);
+                    load_table_by_options(&mut deltalake_table, &options).await?;
+                    Arc::clone(deltalake_table.snapshot()?)
+                }
+            };
+            if will_pin && let (Some(pins), Some(pin_key)) = (pins, pin_key) {
+                pins.insert(pin_key, Arc::clone(&snapshot))?;
+            }
+            snapshot
+        }
+    };
 
     let scan_config = DeltaScanConfig {
         file_column_name: None,
@@ -946,6 +1115,7 @@ fn refresh_catalog_delta_field(catalog_field: &Field, snapshot_field: &Field) ->
         .clone()
         .with_name(snapshot_field.name())
         .with_data_type(data_type)
+        .with_nullable(snapshot_field.is_nullable())
 }
 
 /// Refreshes map entries by position, since the catalog and the Delta log may name
@@ -1129,6 +1299,58 @@ mod tests {
         assert_eq!(refreshed.fields().len(), 2);
         assert_eq!(refreshed.field(0).data_type(), &catalog_timestamp);
         assert_eq!(refreshed.field(1).name(), "extra");
+    }
+
+    #[test]
+    fn catalog_schema_refresh_uses_snapshot_nullability_recursively() {
+        let schema = |nullable, timestamp: DataType, source: &str| {
+            let metadata = HashMap::from([("source".to_string(), source.to_string())]);
+            let field = |name, data_type| {
+                Field::new(name, data_type, nullable).with_metadata(metadata.clone())
+            };
+            let element = Arc::new(field("element", timestamp));
+            let nested =
+                DataType::Struct(vec![field("items", DataType::List(element.clone()))].into());
+            Schema::new_with_metadata(
+                vec![
+                    field("scalar", DataType::Int32),
+                    field("payload", nested.clone()),
+                    field(
+                        "list",
+                        DataType::List(Arc::new(field("element", nested.clone()))),
+                    ),
+                    field("large_list", DataType::LargeList(element.clone())),
+                    field("fixed_list", DataType::FixedSizeList(element, 2)),
+                    field(
+                        "map",
+                        DataType::Map(
+                            Arc::new(Field::new(
+                                "entries",
+                                DataType::Struct(
+                                    vec![
+                                        field("key", DataType::Utf8).with_nullable(false),
+                                        field("value", nested),
+                                    ]
+                                    .into(),
+                                ),
+                                false,
+                            )),
+                            false,
+                        ),
+                    ),
+                ],
+                metadata,
+            )
+        };
+        let catalog_timestamp = DataType::Timestamp(TimeUnit::Microsecond, None);
+        let snapshot_timestamp = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
+        for nullable in [false, true] {
+            let catalog = schema(!nullable, catalog_timestamp.clone(), "catalog");
+            let snapshot = schema(nullable, snapshot_timestamp.clone(), "snapshot");
+            let expected = schema(nullable, catalog_timestamp.clone(), "catalog");
+
+            assert_eq!(refresh_catalog_delta_schema(catalog, &snapshot), expected);
+        }
     }
 
     #[test]

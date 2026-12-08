@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use datafusion::common::HashMap;
 
 use crate::error::{ExecutionError, ExecutionResult};
@@ -50,6 +52,7 @@ impl PeerTracker {
                 flight_initial_connection_window_size: self
                     .options
                     .flight_initial_connection_window_size,
+                runtime: self.options.runtime.clone(),
             };
             WorkerClientSet::new(options)
         });

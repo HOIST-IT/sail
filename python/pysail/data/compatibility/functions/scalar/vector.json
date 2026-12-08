@@ -1,0 +1,27 @@
+[
+  {
+    "module": "pyspark.sql.functions",
+    "function": "vector_cosine_similarity",
+    "status": "supported"
+  },
+  {
+    "module": "pyspark.sql.functions",
+    "function": "vector_inner_product",
+    "status": "supported"
+  },
+  {
+    "module": "pyspark.sql.functions",
+    "function": "vector_l2_distance",
+    "status": "supported"
+  },
+  {
+    "module": "pyspark.sql.functions",
+    "function": "vector_norm",
+    "status": "supported"
+  },
+  {
+    "module": "pyspark.sql.functions",
+    "function": "vector_normalize",
+    "status": "supported"
+  }
+]

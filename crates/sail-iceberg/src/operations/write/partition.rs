@@ -1,14 +1,4 @@
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// SPDX-License-Identifier: Apache-2.0
 
 use datafusion::arrow::array::{Array, ArrayRef, StructArray, UInt32Array, make_array};
 use datafusion::arrow::buffer::NullBuffer;
@@ -31,7 +21,7 @@ fn encode_partition_path_component(value: &str) -> String {
     url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
 }
 
-pub(super) fn build_partition_dir(
+pub(crate) fn build_partition_dir(
     spec: &UnboundPartitionSpec,
     iceberg_schema: &IcebergSchema,
     values: &[Option<Literal>],

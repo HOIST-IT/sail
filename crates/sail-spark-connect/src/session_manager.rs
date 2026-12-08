@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,7 +11,9 @@ use sail_common::actor::ActorSystem;
 use sail_common::config::AppConfig;
 use sail_common::runtime::RuntimeHandle;
 use sail_common_datafusion::catalog::display::DefaultCatalogDisplay;
+use sail_common_datafusion::session::config::SessionConfigService;
 use sail_common_datafusion::session::plan::PlanService;
+use sail_common_datafusion::session::time_zone::set_spark_session_time_zone;
 use sail_plan::catalog::SparkCatalogObjectDisplay;
 use sail_plan::formatter::SparkPlanFormatter;
 use sail_session::session_factory::{
@@ -48,32 +52,30 @@ impl ServerSessionMutator for SparkSessionMutator {
             Box::new(DefaultCatalogDisplay::<SparkCatalogObjectDisplay>::default()),
             Box::new(SparkPlanFormatter),
         );
-        let spark = SparkSession::try_new(
-            info.session_id.clone(),
-            info.user_id.clone(),
-            SparkSessionOptions {
-                execution_heartbeat_interval: Duration::from_secs(
-                    self.config.spark.execution_heartbeat_interval_secs,
-                ),
-            },
-        )
-        .map_err(|e| internal_datafusion_err!("{e}"))?;
-        // Seed the DataFusion `execution.time_zone` from the resolved Spark session timezone at
-        // session creation. `SparkSession::try_new` sets `spark.sql.session.timeZone` to the
-        // system timezone, but nothing otherwise copies it into `SessionConfig`; without this
-        // seed a session that never calls `conf.set` leaves `execution.time_zone = None`, so
-        // Parquet schema inference treats a non-UTC server as UTC. `handle_config_set` and
-        // `handle_config_unset` keep the two in sync thereafter.
-        let session_timezone = spark
+        let spark = Arc::new(
+            SparkSession::try_new(
+                info.session_id.clone(),
+                info.client_session_id.clone(),
+                info.user_id.clone(),
+                SparkSessionOptions {
+                    execution_heartbeat_interval: Duration::from_secs(
+                        self.config.spark.execution_heartbeat_interval_secs,
+                    ),
+                    parquet_binary_as_string: self.config.parquet.binary_as_string,
+                },
+            )
+            .map_err(|e| internal_datafusion_err!("{e}"))?,
+        );
+        let config_service = SessionConfigService::new(spark.clone());
+        let plan_config = spark
             .plan_config()
-            .map_err(|e| internal_datafusion_err!("{e}"))?
-            .session_timezone
-            .to_string();
+            .map_err(|e| internal_datafusion_err!("{e}"))?;
         let mut config = config;
-        config.options_mut().execution.time_zone = Some(session_timezone);
+        set_spark_session_time_zone(config.options_mut(), &plan_config.session_timezone)?;
         Ok(config
             .with_extension(Arc::new(plan_service))
-            .with_extension(Arc::new(spark)))
+            .with_extension(spark)
+            .with_extension(Arc::new(config_service)))
     }
 
     fn mutate_state(
@@ -127,4 +129,45 @@ pub async fn create_spark_session_manager_with_factory(
         system,
     )
     .await?)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::sync::{Arc, OnceLock};
+
+    use sail_common::config::AppConfig;
+    use sail_common::runtime::{RuntimeHandle, RuntimeManager};
+    use sail_telemetry::telemetry::init_telemetry;
+    use sail_telemetry::{ResourceKind, ResourceOptions};
+
+    /// Returns the configuration and the runtime for a test that creates sessions with a session
+    /// manager. The session manager needs telemetry, which a process can only initialize once, so
+    /// every such test in the process shares them.
+    pub(crate) fn test_runtime() -> Result<(Arc<AppConfig>, RuntimeHandle), String> {
+        static RUNTIME: OnceLock<Result<(Arc<AppConfig>, RuntimeManager), String>> =
+            OnceLock::new();
+        let (config, runtime) = RUNTIME
+            .get_or_init(|| {
+                let config = Arc::new(AppConfig::load().map_err(|e| e.to_string())?);
+                let runtime =
+                    RuntimeManager::try_new(&config.runtime).map_err(|e| e.to_string())?;
+                runtime
+                    .handle()
+                    .primary()
+                    .block_on(async {
+                        init_telemetry(
+                            &config.telemetry,
+                            &config.catalog.system,
+                            ResourceOptions {
+                                kind: ResourceKind::Server,
+                            },
+                        )
+                    })
+                    .map_err(|e| e.to_string())?;
+                Ok((config, runtime))
+            })
+            .as_ref()
+            .map_err(Clone::clone)?;
+        Ok((config.clone(), runtime.handle()))
+    }
 }

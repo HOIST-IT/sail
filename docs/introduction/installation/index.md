@@ -5,6 +5,8 @@ rank: 3
 
 # Installation
 
+<RunOnLakeSail />
+
 To quickly get started, you can install Sail from PyPI using `pip`.
 
 ```bash-vue
@@ -30,7 +32,7 @@ Please refer to the [Standalone Binary](/development/recipes/standalone-binary) 
 
 ### Building the Python Package
 
-When the pre-built wheels is not available for your platform, the `pip install` command downloads the source distribution
+When a prebuilt wheel is unavailable for your platform, the `pip install` command downloads the source distribution
 and builds Sail from source.
 
 ::: details
@@ -43,7 +45,7 @@ You need the following build tools for building the Python package from source.
 Installation from source may take 10 - 30 minutes, and the actual build time depends on your system configuration.
 You can pass the `-v` option to the `pip install` command to get more insights into the build process.
 
-Sometimes, you may want to build Sail from source even when the pre-built wheels are available.
+Sometimes, you may want to build Sail from source even when prebuilt wheels are available.
 This can be useful when you want to have Sail optimized for your hardware architecture.
 For example, the following command builds Sail with all features of the current CPU enabled.
 
@@ -59,6 +61,8 @@ for more information about the compiler options that can be specified via the `R
 <script setup>
 import { useData } from "vitepress";
 import { computed } from "vue";
+
+import RunOnLakeSail from "@theme/components/RunOnLakeSail.vue";
 
 const { site } = useData();
 

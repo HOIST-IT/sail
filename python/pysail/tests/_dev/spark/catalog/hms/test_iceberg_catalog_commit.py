@@ -1,0 +1,487 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# ruff: noqa: S608
+"""Iceberg commit tests for HMS-backed catalog tables."""
+
+from __future__ import annotations
+
+import re
+import urllib.parse
+from pathlib import PurePosixPath
+from typing import TYPE_CHECKING
+
+import pytest
+from pyspark.errors import PySparkException
+
+from pysail.tests._dev.spark.catalog.hms.conftest import _reference_catalog_table
+
+if TYPE_CHECKING:
+    from pyspark.sql import SparkSession
+
+
+UUID_METADATA_FILE_PATTERN = re.compile(
+    r"^\d{5}-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.metadata\.json$"
+)
+
+
+def _catalog_properties(reference_spark: SparkSession, database: str, table: str) -> dict[str, str]:
+    scala_properties = _reference_catalog_table(reference_spark, database, table).properties()
+    iterator = scala_properties.iterator()
+    properties: dict[str, str] = {}
+    while iterator.hasNext():
+        entry = iterator.next()
+        properties[str(entry.productElement(0))] = str(entry.productElement(1))
+    return properties
+
+
+def _set_catalog_properties(
+    reference_spark: SparkSession, database: str, table: str, properties: dict[str, str]
+) -> None:
+    jvm = reference_spark._jvm  # noqa: SLF001
+    hadoop_conf = reference_spark._jsc.hadoopConfiguration()  # noqa: SLF001
+    hive_conf = jvm.org.apache.hadoop.hive.conf.HiveConf()
+    hive_conf.set("hive.metastore.uris", hadoop_conf.get("hive.metastore.uris"))
+    client = jvm.org.apache.hadoop.hive.metastore.HiveMetaStoreClient(hive_conf)
+    try:
+        hms_table = client.getTable(database, table)
+        parameters = hms_table.getParameters()
+        parameters.clear()
+        for key, value in properties.items():
+            parameters.put(key, value)
+        client.alter_table(database, table, hms_table)
+    finally:
+        client.close()
+
+
+def _metadata_location(reference_spark: SparkSession, database: str, table: str) -> str:
+    properties = _catalog_properties(reference_spark, database, table)
+    location = properties.get("metadata-location") or properties.get("metadata_location")
+    assert location
+    return location
+
+
+def _metadata_filename(location: str) -> str:
+    return PurePosixPath(urllib.parse.urlparse(location).path).name
+
+
+def _assert_uuid_metadata_location(location: str, expected_version: int | None = None) -> None:
+    filename = _metadata_filename(location)
+    assert UUID_METADATA_FILE_PATTERN.match(filename), filename
+    if expected_version is not None:
+        assert filename.startswith(f"{expected_version:05}-"), filename
+
+
+def test_expiration_rejects_hms_without_mutation(spark, jvm_spark, hms_s3_database, hms_s3_env):
+    from pysail.tests._dev.spark.catalog.hms.test_lakehouse_ddl import _iceberg_metadata, _s3_client
+
+    table = "unsupported_expiration"
+    name = f"{hms_s3_database}.{table}"
+    spark.sql(f"CREATE TABLE {name} (id INT) USING iceberg")
+    spark.sql(f"INSERT INTO {name} VALUES (1)")
+    spark.sql(f"INSERT OVERWRITE {name} VALUES (2)")
+    pointer, metadata = _iceberg_metadata(jvm_spark, hms_s3_database, table, hms_s3_env)
+    before = _reference_catalog_table(jvm_spark, hms_s3_database, table)
+    location = urllib.parse.urlparse(metadata["location"])
+    client = _s3_client(hms_s3_env)
+
+    def inventory():
+        return {
+            item["Key"]: client.get_object(Bucket=location.netloc, Key=item["Key"])["Body"].read()
+            for page in client.get_paginator("list_objects_v2").paginate(
+                Bucket=location.netloc, Prefix=location.path.lstrip("/").rstrip("/") + "/"
+            )
+            for item in page.get("Contents", [])
+        }
+
+    files = inventory()
+    with pytest.raises(Exception, match="pointer-authoritative registrations"):
+        spark.sql(f"CALL system.expire_snapshots('{name}', older_than => TIMESTAMP '2099-01-01')").collect()
+    assert _reference_catalog_table(jvm_spark, hms_s3_database, table).equals(before)
+    assert _metadata_location(jvm_spark, hms_s3_database, table) == pointer
+    assert inventory() == files
+    assert [row.id for row in spark.table(name).collect()] == [2]
+    assert [row.id for row in jvm_spark.table(f"iceberg.{name}").collect()] == [2]
+
+
+def test_sail_insert_advances_hms_iceberg_metadata_location(
+    spark: SparkSession,
+    jvm_spark: SparkSession,
+    hms_s3_database: str,
+) -> None:
+    table = "iceberg_commit"
+    table_fqn = f"{hms_s3_database}.{table}"
+
+    spark.sql(
+        f"""
+        CREATE TABLE {table_fqn}
+        USING ICEBERG
+        AS SELECT 1 AS id, 'a' AS name
+        """
+    )
+    first_location = _metadata_location(jvm_spark, hms_s3_database, table)
+    _assert_uuid_metadata_location(first_location, 0)
+
+    spark.sql(f"INSERT INTO {table_fqn} VALUES (2, 'b'), (3, 'c')")
+    second_location = _metadata_location(jvm_spark, hms_s3_database, table)
+    assert second_location != first_location
+    _assert_uuid_metadata_location(second_location, 1)
+
+    rows = spark.sql(f"SELECT id, name FROM {table_fqn} ORDER BY id").collect()
+    assert [(row.id, row.name) for row in rows] == [(1, "a"), (2, "b"), (3, "c")]
+
+
+def test_sail_reads_and_appends_hms_iceberg_table_with_jvm_style_marker(
+    spark: SparkSession,
+    jvm_spark: SparkSession,
+    hms_s3_database: str,
+) -> None:
+    table = "iceberg_jvm_marker"
+    table_fqn = f"{hms_s3_database}.{table}"
+
+    spark.sql(
+        f"""
+        CREATE TABLE {table_fqn}
+        USING ICEBERG
+        AS SELECT 1 AS id, 'a' AS name
+        """
+    )
+    first_location = _metadata_location(jvm_spark, hms_s3_database, table)
+
+    properties = _catalog_properties(jvm_spark, hms_s3_database, table)
+    properties.pop("spark.sql.sources.provider", None)
+    properties.pop("table_type", None)
+    properties["TABLE_TYPE"] = "ICEBERG"
+    _set_catalog_properties(jvm_spark, hms_s3_database, table, properties)
+    properties = _catalog_properties(jvm_spark, hms_s3_database, table)
+    assert properties.get("TABLE_TYPE") == "ICEBERG"
+    assert "spark.sql.sources.provider" not in properties
+    assert "table_type" not in properties
+
+    rows = spark.sql(f"SELECT id, name FROM {table_fqn}").collect()
+    assert [(row.id, row.name) for row in rows] == [(1, "a")]
+
+    spark.sql(f"INSERT INTO {table_fqn} VALUES (2, 'b')")
+    second_location = _metadata_location(jvm_spark, hms_s3_database, table)
+    assert second_location != first_location
+    _assert_uuid_metadata_location(second_location)
+
+    rows = spark.sql(f"SELECT id, name FROM {table_fqn} ORDER BY id").collect()
+    assert [(row.id, row.name) for row in rows] == [(1, "a"), (2, "b")]
+
+
+def test_hms_rejects_stale_iceberg_metadata_location_update(
+    spark: SparkSession,
+    jvm_spark: SparkSession,
+    hms_s3_database: str,
+) -> None:
+    table = "iceberg_stale_commit"
+    table_fqn = f"{hms_s3_database}.{table}"
+
+    spark.sql(
+        f"""
+        CREATE TABLE {table_fqn}
+        USING ICEBERG
+        AS SELECT 1 AS id, 'a' AS name
+        """
+    )
+    current_location = _metadata_location(jvm_spark, hms_s3_database, table)
+
+    with pytest.raises(Exception, match="catalog-managed Iceberg tables"):
+        spark.sql(
+            f"""
+            ALTER TABLE {table_fqn}
+            SET TBLPROPERTIES (
+              'metadata-location' = '{current_location}.new',
+              'previous_metadata_location' = '{current_location}.stale'
+            )
+            """
+        )
+
+    assert _metadata_location(jvm_spark, hms_s3_database, table) == current_location
+
+
+def test_hms_plain_iceberg_create_records_metadata_location(
+    spark: SparkSession,
+    jvm_spark: SparkSession,
+    hms_s3_database: str,
+) -> None:
+    table = "iceberg_plain_create"
+    table_fqn = f"{hms_s3_database}.{table}"
+
+    spark.sql(
+        f"""
+        CREATE TABLE {table_fqn} (
+          id INT,
+          name STRING
+        )
+        USING ICEBERG
+        """
+    )
+    first_location = _metadata_location(jvm_spark, hms_s3_database, table)
+    _assert_uuid_metadata_location(first_location, 0)
+
+    rows = spark.sql(f"SELECT id, name FROM {table_fqn}").collect()
+    assert rows == []
+
+    spark.sql(f"INSERT INTO {table_fqn} VALUES (1, 'a')")
+    second_location = _metadata_location(jvm_spark, hms_s3_database, table)
+    assert second_location != first_location
+    _assert_uuid_metadata_location(second_location, 1)
+
+    rows = spark.sql(f"SELECT id, name FROM {table_fqn} ORDER BY id").collect()
+    assert [(row.id, row.name) for row in rows] == [(1, "a")]
+
+
+@pytest.mark.integration
+def test_add_files_uses_registered_partition_locations(spark, jvm_spark, hms_s3_database):
+    source = f"{hms_s3_database}.add_files_source"
+    target = f"{hms_s3_database}.add_files_target"
+    root = f"s3://hms-warehouse/{hms_s3_database}"
+    jvm_spark.sql(
+        f"CREATE TABLE {source} (id BIGINT, p STRING) USING parquet PARTITIONED BY (p) LOCATION '{root}/source'"
+    )
+    jvm_spark.createDataFrame([(1,)], "id long").coalesce(1).write.parquet(f"{root}/external")
+    jvm_spark.createDataFrame([(99,)], "id long").coalesce(1).write.parquet(f"{root}/source/p=unregistered")
+    jvm_spark.sql(f"ALTER TABLE {source} ADD PARTITION (p='external') LOCATION '{root}/external'")
+    jvm_spark.sql(f"ALTER TABLE {source} ADD PARTITION (p='empty') LOCATION '{root}/empty'")
+    spark.sql(f"CREATE TABLE {target} (id BIGINT, p STRING) USING iceberg PARTITIONED BY (p)")
+
+    result = spark.sql(f"CALL system.add_files(table => '{target}', source_table => '{source}')").first()
+    assert tuple(result) == (1, None)
+    assert [tuple(row) for row in spark.table(target).select("id", "p").collect()] == [(1, "external")]
+    assert [tuple(row) for row in jvm_spark.table(f"iceberg.{target}").select("id", "p").collect()] == [(1, "external")]
+    result = spark.sql(
+        f"CALL system.add_files(table => '{target}', source_table => '{source}', partition_filter => map('p', 'empty'))"
+    ).first()
+    assert tuple(result) == (0, 0)
+    assert [row.id for row in spark.table(target).collect()] == [1]
+
+    jvm_spark.sql(f"ALTER TABLE {source} ADD PARTITION (p='other') LOCATION 'file:///tmp/{hms_s3_database}/other'")
+    call = f"CALL system.add_files(table => '{target}', source_table => '{source}'"
+    with pytest.raises(PySparkException, match="same object store"):
+        spark.sql(f"{call}, partition_filter => map('p', 'other'))").collect()
+    with pytest.raises(PySparkException, match="not partitioned"):
+        spark.sql(f"{call}, partition_filter => map('unknown', 'other'))").collect()
+    assert tuple(spark.sql(f"{call}, partition_filter => map('p', 'empty'))").first()) == (0, 0)
+    result = spark.sql(f"{call}, partition_filter => map('p', 'external'), check_duplicate_files => false)").first()
+    assert tuple(result) == (1, None)
+    jvm_spark.catalog.refreshTable(f"iceberg.{target}")
+    assert [row.id for row in jvm_spark.table(f"iceberg.{target}").collect()] == [1, 1]
+
+
+@pytest.mark.integration
+def test_add_files_repeated_location_in_one_import(spark, jvm_spark, hms_s3_database):
+    source = f"{hms_s3_database}.source"
+    target = f"{hms_s3_database}.target"
+    root = f"s3://hms-warehouse/{hms_s3_database}"
+    jvm_spark.sql(
+        f"CREATE TABLE {source} (id BIGINT, p STRING) USING parquet PARTITIONED BY (p) LOCATION '{root}/source'"
+    )
+    shared = f"{root}/shared"
+    jvm_spark.range(1, 2).write.parquet(shared)
+    for value in ["a", "b"]:
+        jvm_spark.sql(f"ALTER TABLE {source} ADD PARTITION (p='{value}') LOCATION '{shared}'")
+    spark.sql(f"CREATE TABLE {target} (id BIGINT, p STRING) USING iceberg PARTITIONED BY (p)")
+    call = f"CALL system.add_files(table => '{target}', source_table => '{source}'"
+    with pytest.raises(PySparkException, match="already referenced"):
+        spark.sql(f"{call}, parallelism => 2)").collect()
+    assert jvm_spark.table(f"iceberg.{target}.snapshots").count() == 0
+    assert tuple(spark.sql(f"{call}, check_duplicate_files => false)").first()) == (2, None)
+    assert [tuple(row) for row in spark.table(target).orderBy("p").collect()] == [(1, "a"), (1, "b")]
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("registered_partition", [False, True])
+def test_add_files_catalog_location_with_literal_escape(spark, jvm_spark, hms_s3_database, registered_partition):
+    source = f"{hms_s3_database}.source"
+    target = f"{hms_s3_database}.target"
+    root = f"s3://hms-warehouse/{hms_s3_database}"
+    literal = f"{root}/with%20space"
+    jvm_spark.range(11, 12).write.parquet(literal)
+    jvm_spark.range(22, 23).write.parquet(f"{root}/with space")
+    if registered_partition:
+        jvm_spark.sql(f"CREATE TABLE {source} (id BIGINT) PARTITIONED BY (p STRING) STORED AS parquet")
+        jvm_spark.sql(f"ALTER TABLE {source} ADD PARTITION (p='a') LOCATION '{literal}'")
+        spark.sql(f"CREATE TABLE {target} (id BIGINT, p STRING) USING iceberg PARTITIONED BY (p)")
+    else:
+        jvm_spark.sql(f"CREATE TABLE {source} (id BIGINT) STORED AS parquet LOCATION '{literal}'")
+        spark.sql(f"CREATE TABLE {target} (id BIGINT) USING iceberg")
+    expected = [row.id for row in jvm_spark.table(source).collect()]
+    assert expected == [11]
+    spark.sql(f"CALL system.add_files('{target}', '{source}')").collect()
+    assert [row.id for row in spark.table(target).collect()] == expected
+
+
+def test_stats_procedures(spark, hms_s3_database, jvm_spark, hms_s3_env):
+    from pysail.tests._dev.spark.catalog.hms.test_lakehouse_ddl import _iceberg_metadata
+    from pysail.tests._dev.spark.catalog.stats_utils import check_iceberg_stats
+
+    def read_metadata():
+        return _iceberg_metadata(jvm_spark, hms_s3_database, "procedure_stats", hms_s3_env)[1]
+
+    check_iceberg_stats(spark, f"{hms_s3_database}.procedure_stats", read_metadata)
+
+
+def test_snapshot_publication(spark, jvm_spark, hms_s3_database, hms_s3_env):
+    from pysail.testing._dev.spark.iceberg import exercise_snapshot_publication
+    from pysail.tests._dev.spark.catalog.hms.test_lakehouse_ddl import _iceberg_metadata
+
+    table = f"{hms_s3_database}.publication"
+    spark.sql(f"CREATE TABLE {table} (id BIGINT) USING iceberg")
+    exercise_snapshot_publication(
+        spark, table, lambda: _iceberg_metadata(jvm_spark, hms_s3_database, "publication", hms_s3_env)
+    )
+
+
+def test_publish_jvm_staged_snapshots(spark, jvm_spark, hms_s3_database):
+    table = f"{hms_s3_database}.staged"
+    writer = jvm_spark.newSession()
+    reference = f"iceberg.{table}"
+    writer.sql(f"CREATE TABLE {reference} (id BIGINT) USING iceberg TBLPROPERTIES ('write.wap.enabled'='true')")
+    for identifier in (1, 2):
+        writer.conf.set("spark.wap.id", str(identifier))
+        writer.sql(f"INSERT INTO {reference} VALUES ({identifier})")
+    writer.conf.unset("spark.wap.id")
+    assert writer.table(reference).collect() == []
+    staged = {s.summary["wap.id"]: s.snapshot_id for s in writer.table(f"{reference}.snapshots").collect()}
+    first = staged["1"]
+    assert tuple(spark.sql(f"CALL system.cherrypick_snapshot('{table}', {first})").first()) == (first, first)
+    source, head = spark.sql(f"CALL system.publish_changes('{table}', '2')").first()
+    assert source == staged["2"]
+    assert head != source
+    writer.catalog.refreshTable(reference)
+    assert [row.id for row in writer.sql(f"SELECT id FROM {reference} ORDER BY id").collect()] == [1, 2]
+
+
+def test_sail_create_or_replace_table_as_select_hms_iceberg(
+    spark: SparkSession,
+    jvm_spark: SparkSession,
+    hms_s3_database: str,
+    hms_s3_env: dict[str, str],
+) -> None:
+    from pysail.tests._dev.spark.catalog.hms.test_lakehouse_ddl import _iceberg_metadata
+
+    table = "iceberg_replace_as_select"
+    table_fqn = f"{hms_s3_database}.{table}"
+    reference = f"iceberg.{table_fqn}"
+
+    # 1. CREATE OR REPLACE TABLE ... AS SELECT on a non-existent table
+    spark.sql(
+        f"""
+        CREATE OR REPLACE TABLE {table_fqn}
+        USING ICEBERG
+        AS SELECT 1 AS id, 'a' AS name
+        """
+    )
+    first_location, first_metadata = _iceberg_metadata(jvm_spark, hms_s3_database, table, hms_s3_env)
+    _assert_uuid_metadata_location(first_location, 0)
+    assert [(row.id, row.name) for row in spark.sql(f"SELECT id, name FROM {table_fqn}").collect()] == [(1, "a")]
+    jvm_spark.catalog.refreshTable(reference)
+    assert [(row.id, row.name) for row in jvm_spark.sql(f"SELECT id, name FROM {reference}").collect()] == [(1, "a")]
+
+    # 2. CREATE OR REPLACE TABLE ... AS SELECT on an existing table with new schema, partitioning, and properties
+    spark.sql(
+        f"""
+        CREATE OR REPLACE TABLE {table_fqn}
+        USING ICEBERG
+        PARTITIONED BY (p)
+        TBLPROPERTIES ('custom.prop' = 'v2')
+        AS SELECT 2 AS id, 'x' AS p, 'b' AS label
+        """
+    )
+    second_location, second_metadata = _iceberg_metadata(jvm_spark, hms_s3_database, table, hms_s3_env)
+    assert second_location != first_location
+    _assert_uuid_metadata_location(second_location, 1)
+    second_props = _catalog_properties(jvm_spark, hms_s3_database, table)
+    assert second_props.get("previous_metadata_location") == first_location
+    assert second_props.get("custom.prop") == "v2"
+    assert second_metadata["table-uuid"] == first_metadata["table-uuid"]
+    assert len(second_metadata["snapshots"]) == 2
+    assert any(entry["metadata-file"] == first_location for entry in second_metadata["metadata-log"])
+    assert [(row.id, row.p, row.label) for row in spark.sql(f"SELECT id, p, label FROM {table_fqn}").collect()] == [
+        (2, "x", "b")
+    ]
+    jvm_spark.catalog.refreshTable(reference)
+    assert [(row.id, row.p, row.label) for row in jvm_spark.sql(f"SELECT id, p, label FROM {reference}").collect()] == [
+        (2, "x", "b")
+    ]
+
+    # 3. REPLACE TABLE ... AS SELECT on an existing table
+    spark.sql(
+        f"""
+        REPLACE TABLE {table_fqn}
+        USING ICEBERG
+        AS SELECT 3 AS k
+        """
+    )
+    third_location, _ = _iceberg_metadata(jvm_spark, hms_s3_database, table, hms_s3_env)
+    assert third_location != second_location
+    _assert_uuid_metadata_location(third_location, 2)
+    assert [(row.k,) for row in spark.sql(f"SELECT k FROM {table_fqn}").collect()] == [(3,)]
+    jvm_spark.catalog.refreshTable(reference)
+    assert [(row.k,) for row in jvm_spark.sql(f"SELECT k FROM {reference}").collect()] == [(3,)]
+
+    # 4. REPLACE TABLE on a missing table fails
+    with pytest.raises(PySparkException):
+        spark.sql(
+            f"""
+            REPLACE TABLE {hms_s3_database}.missing_replace_target
+            USING ICEBERG
+            AS SELECT 1 AS id
+            """
+        ).collect()
+
+
+def test_sail_empty_create_or_replace_table_hms_iceberg(
+    spark: SparkSession,
+    jvm_spark: SparkSession,
+    hms_s3_database: str,
+    hms_s3_env: dict[str, str],
+) -> None:
+    from pysail.tests._dev.spark.catalog.hms.test_lakehouse_ddl import _iceberg_metadata
+
+    table = "iceberg_empty_replace"
+    table_fqn = f"{hms_s3_database}.{table}"
+    reference = f"iceberg.{table_fqn}"
+
+    # 1. CREATE OR REPLACE TABLE (cols) on a non-existent table
+    spark.sql(f"CREATE OR REPLACE TABLE {table_fqn} (id INT NOT NULL, name STRING) USING ICEBERG")
+    first_location, first_metadata = _iceberg_metadata(jvm_spark, hms_s3_database, table, hms_s3_env)
+    _assert_uuid_metadata_location(first_location, 0)
+    assert first_metadata.get("snapshots", []) == []
+    assert spark.sql(f"SELECT id, name FROM {table_fqn}").collect() == []
+
+    spark.sql(f"INSERT INTO {table_fqn} VALUES (1, 'old')")
+    assert [(r.id, r.name) for r in spark.sql(f"SELECT id, name FROM {table_fqn}").collect()] == [(1, "old")]
+
+    # 2. CREATE OR REPLACE TABLE (cols) on an existing table clears data and preserves UUID & history
+    spark.sql(
+        f"""
+        CREATE OR REPLACE TABLE {table_fqn} (k BIGINT NOT NULL, p STRING)
+        USING ICEBERG
+        PARTITIONED BY (p)
+        TBLPROPERTIES ('custom.empty' = 'yes')
+        """
+    )
+    replaced_location, replaced_metadata = _iceberg_metadata(jvm_spark, hms_s3_database, table, hms_s3_env)
+    _assert_uuid_metadata_location(replaced_location, 2)
+    assert replaced_metadata["table-uuid"] == first_metadata["table-uuid"]
+    assert len(replaced_metadata["snapshots"]) == 1
+    assert spark.sql(f"SELECT k, p FROM {table_fqn}").collect() == []
+    jvm_spark.catalog.refreshTable(reference)
+    assert jvm_spark.sql(f"SELECT k, p FROM {reference}").collect() == []
+
+    spark.sql(f"INSERT INTO {table_fqn} VALUES (99, 'new')")
+    assert [(r.k, r.p) for r in spark.sql(f"SELECT k, p FROM {table_fqn}").collect()] == [(99, "new")]
+    jvm_spark.catalog.refreshTable(reference)
+    assert [(r.k, r.p) for r in jvm_spark.sql(f"SELECT k, p FROM {reference}").collect()] == [(99, "new")]
+
+    # 3. REPLACE TABLE (cols) on an existing table clears data again
+    spark.sql(f"REPLACE TABLE {table_fqn} (z INT) USING ICEBERG")
+    assert spark.sql(f"SELECT z FROM {table_fqn}").collect() == []
+    jvm_spark.catalog.refreshTable(reference)
+    assert jvm_spark.sql(f"SELECT z FROM {reference}").collect() == []
+
+    # 4. REPLACE TABLE (cols) on a missing table fails
+    with pytest.raises(PySparkException):
+        spark.sql(f"REPLACE TABLE {hms_s3_database}.missing_empty_replace (id INT) USING ICEBERG").collect()

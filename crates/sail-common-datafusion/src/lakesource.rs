@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -9,7 +11,9 @@ use datafusion::logical_expr::LogicalPlan;
 use datafusion_common::{Result, not_impl_err};
 
 use crate::catalog::{CatalogPartitionField, LakehouseExecutionContext};
-use crate::datasource::{DataSource, DeleteInfo, MergeInfo, SourceInfo, UpdateInfo};
+use crate::datasource::{
+    DataSource, DeleteInfo, MergeInfo, RowLevelTarget, SourceInfo, UpdateInfo,
+};
 use crate::lakeprocedure::LakeProcedureProvider;
 use crate::lakerelation::LakeRelationProvider;
 
@@ -18,12 +22,35 @@ use crate::lakerelation::LakeRelationProvider;
 pub struct LakeSourceMetadata {
     pub schema: SchemaRef,
     pub properties: Vec<(String, String)>,
+    /// Authoritative partitioning when available, including `Some(vec![])` for unpartitioned tables.
+    pub partition_by: Option<Vec<CatalogPartitionField>>,
+}
+
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct CloneMetrics {
+    pub source_table_size: i64,
+    pub source_num_of_files: i64,
+    pub num_removed_files: i64,
+    pub num_copied_files: i64,
+    pub removed_files_size: i64,
+    pub copied_files_size: i64,
+}
+
+/// A validated zero-copy snapshot and its deferred storage publication.
+/// Preparation must not mutate storage. Publication must never delete shared data.
+pub struct LakeSourceClone {
+    pub metrics: Option<CloneMetrics>,
+    pub metadata: LakeSourceMetadata,
+    pub publish: futures::future::BoxFuture<'static, Result<()>>,
+    /// Best-effort storage maintenance to run after successful publication.
+    pub post_commit: futures::future::BoxFuture<'static, ()>,
 }
 
 /// A column definition used when catalog DDL asks a lake source to create
 /// storage metadata before registering the catalog object.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LakeSourceCreateTableColumn {
+    pub metadata: std::collections::BTreeMap<String, String>,
     pub name: String,
     pub data_type: DataType,
     pub nullable: bool,
@@ -80,6 +107,10 @@ pub struct LakeSourceAlterTableResult {
 /// A row-level operation that requires lake-source-specific planning.
 #[derive(Debug, Clone)]
 pub enum RowLevelOperation {
+    Truncate {
+        target_plan: Arc<LogicalPlan>,
+        target: Box<RowLevelTarget>,
+    },
     Delete(Box<DeleteInfo>),
     Update(Box<UpdateInfo>),
     Merge(Box<MergeInfo>),
@@ -132,6 +163,7 @@ pub enum LakeSourceAlterTableOperation {
     AlterColumnType {
         column_path: Vec<String>,
         data_type: DataType,
+        metadata: Vec<(String, String)>,
         case_sensitive: bool,
     },
     /// Alters the default expression of a table column.
@@ -157,6 +189,16 @@ pub trait LakeSource: DataSource {
         None
     }
 
+    /// Whether the read options select a version of the table instead of its current version.
+    fn selects_table_version(&self, _options: &[(String, String)]) -> bool {
+        false
+    }
+
+    /// Whether a read with the given options pins a table snapshot for the statement.
+    fn pins_snapshot(&self, options: &[(String, String)]) -> bool {
+        !self.selects_table_version(options)
+    }
+
     fn procedure_provider(self: Arc<Self>) -> Option<Arc<dyn LakeProcedureProvider>> {
         None
     }
@@ -170,6 +212,7 @@ pub trait LakeSource: DataSource {
         Ok(LakeSourceMetadata {
             schema: self.infer_schema(ctx, info).await?,
             properties: vec![],
+            partition_by: None,
         })
     }
 
@@ -187,11 +230,37 @@ pub trait LakeSource: DataSource {
     /// at DDL time can keep the default no-op.
     async fn create_table_metadata(
         &self,
-        runtime_env: Arc<RuntimeEnv>,
+        ctx: &TaskContext,
         info: LakeSourceCreateTableInfo,
     ) -> Result<LakeSourceCreateTableResult> {
-        let _ = (runtime_env, info);
+        let _ = (ctx, info);
         Ok(LakeSourceCreateTableResult::default())
+    }
+
+    /// Prepares an independent log referencing the source snapshot's existing files.
+    /// Resolve the source only when the destination requires a clone.
+    async fn prepare_shallow_clone(
+        &self,
+        ctx: &TaskContext,
+        source: futures::future::BoxFuture<'_, Result<String>>,
+        destination: &str,
+        mode: sail_common::spec::CreateTableMode,
+    ) -> Result<LakeSourceClone> {
+        let _ = (ctx, source, destination, mode);
+        not_impl_err!("SHALLOW CLONE is not supported for '{}'", self.name())
+    }
+
+    /// Atomically creates or replaces an empty lakehouse table from a staged catalog replacement.
+    async fn replace_empty_table(
+        &self,
+        ctx: &TaskContext,
+        replacement: crate::catalog::TableReplacement,
+    ) -> Result<()> {
+        let _ = (ctx, replacement);
+        not_impl_err!(
+            "empty table replacement is not supported for '{}'",
+            self.name()
+        )
     }
 
     /// Creates a logical plan for a row-level operation.
@@ -202,6 +271,10 @@ pub trait LakeSource: DataSource {
     ) -> Result<LogicalPlan> {
         let _ = ctx;
         match operation {
+            RowLevelOperation::Truncate { .. } => not_impl_err!(
+                "TRUNCATE TABLE is not yet implemented for lake source '{}'",
+                self.name()
+            ),
             RowLevelOperation::Delete(_) => not_impl_err!(
                 "DELETE is not yet implemented for lake source '{}'",
                 self.name()
@@ -246,9 +319,10 @@ pub trait LakeSource: DataSource {
             LakeSourceAlterTableOperation::AlterColumnType {
                 column_path,
                 data_type,
+                metadata,
                 ..
             } => {
-                self.alter_table_column_type(runtime_env, path, column_path, data_type)
+                self.alter_table_column_type(runtime_env, path, column_path, data_type, metadata)
                     .await
             }
             LakeSourceAlterTableOperation::AlterColumnDefault {
@@ -297,8 +371,9 @@ pub trait LakeSource: DataSource {
         path: &str,
         column_path: Vec<String>,
         data_type: DataType,
+        metadata: Vec<(String, String)>,
     ) -> Result<()> {
-        let _ = (runtime_env, path, column_path, data_type);
+        let _ = (runtime_env, path, column_path, data_type, metadata);
         not_impl_err!(
             "Column type alteration not supported for lake source '{}'",
             self.name()

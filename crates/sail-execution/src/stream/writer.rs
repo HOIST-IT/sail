@@ -1,8 +1,11 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use std::fmt;
 
 use datafusion::arrow::array::RecordBatch;
 use datafusion::common::{DataFusionError, Result};
 use futures::future::try_join_all;
+use sail_common_datafusion::error::CommonErrorCause;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskStreamWriteState {
@@ -23,6 +26,9 @@ pub trait TaskStreamSink: Send {
     async fn write(&mut self, batches: Vec<Option<RecordBatch>>) -> Result<TaskStreamWriteState>;
     async fn commit(self: Box<Self>) -> Result<()>;
     async fn abort(self: Box<Self>) -> Result<()>;
+    async fn fail(self: Box<Self>, _cause: CommonErrorCause) -> Result<()> {
+        self.abort().await
+    }
 }
 
 /// A physical sink for exactly one channel of the task stream.
@@ -72,10 +78,8 @@ impl TaskStreamSink for MultiChannelTaskStreamSink {
     }
 
     async fn commit(self: Box<Self>) -> Result<()> {
-        // A consumer may finish without reading one channel (for example, an
-        // empty hash-join build partition). Do not let that channel's buffered
-        // data prevent other channels from reaching end-of-stream. Once the
-        // consumers finish, stage cleanup releases any unread channels.
+        // Commit the channels concurrently so that slow I/O on one channel
+        // does not delay the others.
         try_join_all(self.sinks.into_iter().flatten().map(|sink| sink.commit())).await?;
         Ok(())
     }

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use chumsky::Parser;
 use chumsky::extra::ParserExtra;
 use chumsky::input::{Input, ValueInput};
@@ -417,7 +419,8 @@ pub struct PivotClause {
     #[parser(function = |e, o| sequence(compose((e, column_ident(o)), o), unit(o)))]
     pub aggregates: Sequence<NamedExpr, Comma>,
     pub r#for: For,
-    pub columns: IdentList,
+    /// A single column, or a parenthesized list of columns.
+    pub columns: Either<Ident, IdentList>,
     pub r#in: In,
     #[parser(function = |e, o| compose(e, o))]
     pub values: NamedExprList,

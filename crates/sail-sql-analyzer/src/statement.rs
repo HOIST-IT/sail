@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use std::iter::once;
 
 use either::Either;
@@ -139,6 +141,54 @@ pub fn from_ast_statement(statement: Statement) -> SqlResult<spec::Plan> {
                 },
             )))
         }
+        Statement::Optimize {
+            target,
+            full,
+            predicate,
+            zorder,
+            ..
+        } => {
+            let mut arguments = vec![];
+            if full.is_some() {
+                arguments.push((
+                    "full".into(),
+                    spec::Expr::Literal(spec::Literal::Boolean { value: Some(true) }),
+                ));
+            }
+            if let Some(predicate) = predicate {
+                arguments.push((
+                    "predicate".into(),
+                    lakehouse_string(predicate.condition.text().trim().to_string()),
+                ));
+            }
+            if let Some(zorder) = zorder {
+                arguments.push(("zorder".into(), lakehouse_string(zorder.text())));
+            }
+            delta_table_procedure("optimize", target, arguments)
+        }
+        Statement::Vacuum {
+            target, clauses, ..
+        } => {
+            let mut arguments = vec![];
+            for clause in clauses {
+                use sail_sql_parser::ast::statement::VacuumClause;
+                let (key, value) = match clause {
+                    VacuumClause::Retain(_, value, _) => (
+                        "retention_hours",
+                        lakehouse_string(value.text().trim().to_string()),
+                    ),
+                    VacuumClause::DryRun(_, _) => (
+                        "dry_run",
+                        spec::Expr::Literal(spec::Literal::Boolean { value: Some(true) }),
+                    ),
+                    VacuumClause::Mode(mode) => {
+                        ("mode", lakehouse_string(mode.text().trim().to_string()))
+                    }
+                };
+                arguments.push((key.into(), value));
+            }
+            delta_table_procedure("vacuum", target, arguments)
+        }
         Statement::SetCatalog {
             set: _,
             catalog: _,
@@ -170,6 +220,12 @@ pub fn from_ast_statement(statement: Statement) -> SqlResult<spec::Plan> {
         } => {
             let node = spec::CommandNode::SetCurrentDatabase {
                 database: from_ast_object_name(name)?,
+            };
+            Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
+        }
+        Statement::Use { r#use: _, name } => {
+            let node = spec::CommandNode::SetCurrentNamespace {
+                name: from_ast_object_name(name)?,
             };
             Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
         }
@@ -250,19 +306,25 @@ pub fn from_ast_statement(statement: Statement) -> SqlResult<spec::Plan> {
         Statement::CreateTable {
             create: _,
             or_replace,
-            temporary: _, // TODO: handle temporary tables
+            temporary,
             external,
             table: _,
             if_not_exists,
             name,
             columns,
             like,
+            clone,
             using,
             clauses,
             r#as,
         } => {
             if like.is_some() {
                 return Err(SqlError::todo("LIKE in CREATE TABLE"));
+            }
+            if clone.is_some() && temporary.is_some() {
+                return Err(SqlError::invalid(
+                    "SHALLOW CLONE cannot create a temporary table",
+                ));
             }
             let definition = TableDefinition {
                 external: external.is_some(),
@@ -276,7 +338,16 @@ pub fn from_ast_statement(statement: Statement) -> SqlResult<spec::Plan> {
             };
             let table = from_ast_object_name(name)?;
             let (definition, query) = from_ast_table_definition(definition)?;
-            let node = if let Some(query) = query {
+            let node = if let Some((_, _, source)) = clone {
+                if query.is_some() {
+                    return Err(SqlError::invalid("SHALLOW CLONE cannot have AS SELECT"));
+                }
+                spec::CommandNode::CloneTable {
+                    table,
+                    source: from_ast_object_name(source)?,
+                    definition,
+                }
+            } else if let Some(query) = query {
                 spec::CommandNode::CreateTableAsSelect {
                     table,
                     definition,
@@ -292,6 +363,7 @@ pub fn from_ast_statement(statement: Statement) -> SqlResult<spec::Plan> {
             external,
             table: _,
             name,
+            clone,
             columns,
             using,
             clauses,
@@ -309,7 +381,16 @@ pub fn from_ast_statement(statement: Statement) -> SqlResult<spec::Plan> {
             };
             let table = from_ast_object_name(name)?;
             let (definition, query) = from_ast_table_definition(definition)?;
-            let node = if let Some(query) = query {
+            let node = if let Some((_, _, source)) = clone {
+                if query.is_some() {
+                    return Err(SqlError::invalid("SHALLOW CLONE cannot have AS SELECT"));
+                }
+                spec::CommandNode::CloneTable {
+                    table,
+                    source: from_ast_object_name(source)?,
+                    definition,
+                }
+            } else if let Some(query) = query {
                 spec::CommandNode::CreateTableAsSelect {
                     table,
                     definition,
@@ -354,6 +435,16 @@ pub fn from_ast_statement(statement: Statement) -> SqlResult<spec::Plan> {
                 table: from_ast_object_name(name)?,
                 if_exists: if_exists.is_some(),
                 purge: purge.is_some(),
+            };
+            Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
+        }
+        Statement::TruncateTable {
+            truncate: _,
+            table: _,
+            name,
+        } => {
+            let node = spec::CommandNode::TruncateTable {
+                table: from_ast_object_name(name)?,
             };
             Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
         }
@@ -942,10 +1033,6 @@ pub fn from_ast_statement(statement: Statement) -> SqlResult<spec::Plan> {
                                         values.len()
                                     )));
                                 }
-                                let values = values
-                                    .into_iter()
-                                    .map(expr_with_default_column_values)
-                                    .collect();
                                 spec::MergeNotMatchedByTargetAction::InsertColumns {
                                     columns,
                                     values,
@@ -1245,6 +1332,21 @@ pub fn from_ast_statement(statement: Statement) -> SqlResult<spec::Plan> {
         }
         Statement::Describe { describe: _, item } => {
             let node = match item {
+                DescribeItem::DeltaDetail { target, .. } => {
+                    return delta_table_procedure("describe_detail", target, vec![]);
+                }
+                DescribeItem::DeltaHistory { target, limit, .. } => {
+                    let arguments = limit
+                        .map(|(_, limit)| {
+                            (
+                                "limit".into(),
+                                lakehouse_string(limit.text().trim().to_string()),
+                            )
+                        })
+                        .into_iter()
+                        .collect();
+                    return delta_table_procedure("describe_history", target, arguments);
+                }
                 DescribeItem::Query { query: _, item } => {
                     let query = from_ast_query(item)?;
                     spec::CommandNode::DescribeQuery {
@@ -2404,6 +2506,7 @@ fn from_ast_column_alteration_list(
             Ok(spec::ColumnChange::Add {
                 path: from_ast_object_name(name)?.into(),
                 data_type: from_ast_data_type(data_type)?,
+                metadata: Default::default(),
                 nullable: !options.not_null,
                 comment: options.comment.map(from_ast_string).transpose()?,
                 default: options.default.map(|expr| expr.text().trim().to_string()),
@@ -2439,10 +2542,7 @@ fn from_ast_merge_assignment_list(
         .into_items()
         .map(|assignment| {
             let Assignment { target, value, .. } = assignment;
-            Ok((
-                from_ast_object_name(target)?,
-                expr_with_default_column_values(from_ast_expression(value)?),
-            ))
+            Ok((from_ast_object_name(target)?, from_ast_expression(value)?))
         })
         .collect()
 }
@@ -2730,7 +2830,7 @@ fn from_ast_alter_table_operation(
             let change = match operation {
                 AlterColumnOperation::Comment(_, value) => spec::ColumnChange::Comment {
                     path,
-                    comment: from_ast_string(value)?,
+                    comment: Some(from_ast_string(value)?),
                 },
                 AlterColumnOperation::SetNotNull(..) => spec::ColumnChange::Nullability {
                     path,
@@ -2793,4 +2893,30 @@ fn from_ast_alter_view_operation(
     _operation: AlterViewOperation,
 ) -> SqlResult<spec::AlterViewOperation> {
     Ok(spec::AlterViewOperation::Unknown)
+}
+
+fn lakehouse_string(value: String) -> spec::Expr {
+    spec::Expr::Literal(spec::Literal::Utf8 { value: Some(value) })
+}
+
+fn delta_table_procedure(
+    procedure: &str,
+    target: Either<
+        sail_sql_parser::ast::literal::StringLiteral,
+        sail_sql_parser::ast::identifier::ObjectName,
+    >,
+    arguments: Vec<(spec::Identifier, spec::Expr)>,
+) -> SqlResult<spec::Plan> {
+    let target = match target {
+        Either::Left(path) => spec::LakehouseCommandTarget::Path(from_ast_string(path)?),
+        Either::Right(table) => spec::LakehouseCommandTarget::Table(from_ast_object_name(table)?),
+    };
+    Ok(spec::Plan::Command(spec::CommandPlan::new(
+        spec::CommandNode::CallTableProcedure {
+            format: "delta".to_string(),
+            procedure: procedure.to_string(),
+            target,
+            arguments,
+        },
+    )))
 }

@@ -1,12 +1,17 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field, FieldRef, Fields};
-use datafusion_common::{Column, DFSchema, DFSchemaRef, TableReference};
+use datafusion_common::{Column, DFSchema, DFSchemaRef, ScalarValue, TableReference};
 use datafusion_expr::expr::{LambdaVariable, ScalarFunction};
-use datafusion_expr::{ScalarUDF, col, expr, lit};
+use datafusion_expr::{ExprSchemable, ScalarUDF, cast, col, expr, lit, try_cast};
 use datafusion_functions::core::get_field;
+use datafusion_functions_nested::expr_fn::{array_element, map_extract};
 use sail_common::spec;
-use sail_function::scalar::array_struct_field::ArrayStructField;
+use sail_function::scalar::conversion::cast_string_to_int32::parse_spark_legacy_string_to_i64;
+use sail_function::scalar::datetime::date::Date;
+use sail_function::scalar::r#struct::array_struct_field::ArrayStructField;
 
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{FunctionContextInput, ScalarFunctionInput};
@@ -60,7 +65,7 @@ impl PlanResolver<'_> {
             return Ok(NamedExpr::new(vec![display], expr));
         }
         if let Some((name, expr)) =
-            self.resolve_aggregate_field(&name, state.get_grouping_for_having())?
+            self.resolve_grouping_field(&name, state.get_grouping_for_having())?
         {
             return Ok(NamedExpr::new(vec![name], expr));
         }
@@ -93,8 +98,26 @@ impl PlanResolver<'_> {
         if let FieldResolution::Resolved(name, expr) = local {
             return Ok(NamedExpr::new(vec![name], expr));
         }
-        if let Some((name, expr)) =
-            self.resolve_aggregate_field(&name, state.get_projections_for_grouping())?
+        if plan_id.is_none()
+            && matches!(local, FieldResolution::Missing)
+            && let [root, inner @ ..] = name.parts()
+            && let Some((_, expr)) = self.resolve_aggregate_field(
+                &spec::ObjectName::from(vec![root.clone()]),
+                state.get_lateral_projections(),
+            )?
+        {
+            let data_type = expr.get_type(schema)?;
+            let expr = self
+                .resolve_potentially_nested_field(expr, &data_type, inner)?
+                .ok_or_else(|| {
+                    PlanError::analysis(format!("cannot resolve lateral alias: {name:?}"))
+                })?;
+            let display = inner.last().unwrap_or(root).as_ref().to_string();
+            return Ok(NamedExpr::new(vec![display], expr));
+        }
+        if self.config.group_by_aliases
+            && let Some((name, expr)) =
+                self.resolve_aggregate_field(&name, state.get_projections_for_grouping())?
         {
             return Ok(NamedExpr::new(vec![name], expr));
         }
@@ -156,9 +179,8 @@ impl PlanResolver<'_> {
                 }
                 Ok(FieldResolution::Missing) => {}
                 Ok(FieldResolution::Unsupported) => {
-                    // A map value or array item that Spark can extract keeps this
-                    // output's bindings. Do not fall back to an older attribute.
-                    // TODO: Extract map values and array items by dotted names.
+                    // Spark binds the name to this output even if it cannot extract the value,
+                    // so do not fall back to an older attribute.
                     return Err(PlanError::analysis(format!(
                         "attribute {name:?} is missing from the schema: cannot resolve attribute"
                     )));
@@ -269,10 +291,11 @@ impl PlanResolver<'_> {
 
     fn is_literal_function_name(name: &spec::ObjectName) -> bool {
         // The names in Spark's `LiteralFunctionResolution`.
-        const LITERAL_FUNCTION_NAMES: [&str; 7] = [
+        const LITERAL_FUNCTION_NAMES: [&str; 8] = [
             "current_date",
             "current_timestamp",
             "current_time",
+            "localtime",
             "current_user",
             "user",
             "session_user",
@@ -334,7 +357,7 @@ impl PlanResolver<'_> {
                 return None;
             }
             let info = state.get_field_info(field.name()).ok()?;
-            (!info.is_hidden()
+            ((!info.is_hidden() || qualifier.is_some())
                 && info.matches(root, plan_id)
                 && (!self.config.case_sensitive || info.name() == root))
                 .then_some((field_qualifier, field, info))
@@ -391,6 +414,28 @@ impl PlanResolver<'_> {
         Ok(FieldResolution::Missing)
     }
 
+    /// A cast keeps the name of its column, so `GROUP BY k, cast(k AS bigint)` has two grouping
+    /// expressions named `k`. As in Spark, the name refers to the column itself.
+    fn resolve_grouping_field(
+        &self,
+        name: &spec::ObjectName,
+        grouping: &[NamedExpr],
+    ) -> PlanResult<Option<(String, expr::Expr)>> {
+        let select = |keep: fn(&expr::Expr) -> bool| {
+            grouping
+                .iter()
+                .filter(|x| keep(&x.expr))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let columns = select(|x| matches!(x, expr::Expr::Column(_)));
+        if let Some(field) = self.resolve_aggregate_field(name, &columns)? {
+            return Ok(Some(field));
+        }
+        let keys = select(|x| !matches!(x, expr::Expr::GroupingSet(_)));
+        self.resolve_aggregate_field(name, &keys)
+    }
+
     fn resolve_aggregate_field(
         &self,
         name: &spec::ObjectName,
@@ -406,7 +451,7 @@ impl PlanResolver<'_> {
                     name: agg, expr, ..
                 } = expr;
                 match agg.as_slice() {
-                    [agg] if agg.eq_ignore_ascii_case(name.as_ref()) => {
+                    [agg] if self.merge_name_key(agg) == self.merge_name_key(name.as_ref()) => {
                         Some((name.as_ref().to_string(), expr.clone()))
                     }
                     _ => None,
@@ -434,7 +479,7 @@ impl PlanResolver<'_> {
         let mut candidates = schema
             .iter()
             .filter_map(|(qualifier, field)| {
-                if qualifier.is_some() {
+                if qualifier.is_some() && plan_id.is_none() {
                     return None;
                 }
                 let Ok(info) = state.get_field_info(field.name()) else {
@@ -443,10 +488,12 @@ impl PlanResolver<'_> {
                 if !info.is_hidden() {
                     return None;
                 }
-                if info.matches(name.as_ref(), plan_id) {
+                if info.matches(name.as_ref(), plan_id)
+                    && (!self.config.case_sensitive || info.name() == name.as_ref())
+                {
                     Some((
                         name.as_ref().to_string(),
-                        expr::Expr::Column(Column::new_unqualified(field.name())),
+                        expr::Expr::Column(Column::new(qualifier.cloned(), field.name())),
                     ))
                 } else {
                     None
@@ -467,44 +514,34 @@ impl PlanResolver<'_> {
         schema: &DFSchemaRef,
         state: &mut PlanResolverState,
     ) -> PlanResult<Option<(String, expr::Expr)>> {
-        let candidates = Self::generate_qualified_field_candidates(name.parts());
-        let mut candidates = schema
-            .iter()
-            .flat_map(|(qualifier, field)| {
-                let Ok(info) = state.get_field_info(field.name()) else {
-                    return vec![];
-                };
-                if info.is_hidden() {
-                    return vec![];
-                }
-                candidates
-                    .iter()
-                    .filter(|(q, name)| {
-                        qualifier_matches(q.as_ref(), qualifier, self.config.case_sensitive, state)
-                            && info.matches(name.as_ref(), None)
-                            && (!self.config.case_sensitive || info.name() == name.as_ref())
-                    })
-                    .map(|(_, name)| {
-                        (
-                            name.as_ref().to_string(),
-                            expr::Expr::OuterReferenceColumn(
-                                field.clone(),
-                                Column::new(qualifier.cloned(), field.name()),
-                            ),
-                        )
-                    })
-                    .collect()
-            })
-            .collect::<Vec<_>>();
-        if candidates.len() > 1 {
-            return Err(PlanError::AnalysisError(format!(
-                "ambiguous outer attribute: {name:?}"
-            )));
+        for (q, root, inner) in Self::generate_qualified_nested_field_candidates(name.parts()).rev()
+        {
+            let mut fields =
+                self.matching_root_fields(schema, q.as_ref(), root.as_ref(), None, state);
+            let Some((qualifier, field, info)) = fields.next() else {
+                continue;
+            };
+            if fields.any(|(other_qualifier, _, other)| {
+                other_qualifier != qualifier || other.origin() != info.origin()
+            }) {
+                return Err(PlanError::analysis(format!(
+                    "ambiguous outer attribute: {name:?}"
+                )));
+            }
+            let outer = expr::Expr::OuterReferenceColumn(
+                field.clone(),
+                Column::new(qualifier.cloned(), field.name()),
+            );
+            return self
+                .resolve_potentially_nested_field(outer, field.data_type(), inner)
+                .map(|expr| {
+                    expr.map(|expr| (inner.last().unwrap_or(root).as_ref().to_string(), expr))
+                });
         }
-        Ok(candidates.pop())
+        Ok(None)
     }
 
-    fn resolve_potentially_nested_field<T: AsRef<str>>(
+    pub(super) fn resolve_potentially_nested_field<T: AsRef<str>>(
         &self,
         expr: expr::Expr,
         data_type: &DataType,
@@ -526,6 +563,8 @@ impl PlanResolver<'_> {
                 }
                 DataType::List(field)
                 | DataType::LargeList(field)
+                | DataType::ListView(field)
+                | DataType::LargeListView(field)
                 | DataType::FixedSizeList(field, _) => {
                     let DataType::Struct(fields) = field.data_type() else {
                         return Ok(None);
@@ -544,30 +583,54 @@ impl PlanResolver<'_> {
                     let data_type = match data_type {
                         DataType::List(_) => DataType::List(item),
                         DataType::LargeList(_) => DataType::LargeList(item),
+                        DataType::ListView(_) => DataType::ListView(item),
+                        DataType::LargeListView(_) => DataType::LargeListView(item),
                         DataType::FixedSizeList(_, size) => DataType::FixedSizeList(item, *size),
                         _ => unreachable!("list data type matched above"),
                     };
                     self.resolve_potentially_nested_field(expr, &data_type, remaining)
+                }
+                DataType::Map(field, _) => {
+                    let DataType::Struct(fields) = field.data_type() else {
+                        return Ok(None);
+                    };
+                    let (Some(key), Some(value)) = (fields.first(), fields.get(1)) else {
+                        return Ok(None);
+                    };
+                    let Some(key) = self.map_key_from_name(name.as_ref(), key.data_type()) else {
+                        return Ok(None);
+                    };
+                    let expr = array_element(map_extract(expr, key), lit(1));
+                    self.resolve_potentially_nested_field(expr, value.data_type(), remaining)
                 }
                 _ => Ok(None),
             },
         }
     }
 
-    fn generate_qualified_field_candidates<T: AsRef<str>>(
-        name: &[T],
-    ) -> Vec<(Option<Vec<String>>, &T)> {
-        match name.split_last() {
-            Some((field, qualifier)) => vec![(
-                (!qualifier.is_empty()).then(|| {
-                    qualifier
-                        .iter()
-                        .map(|part| part.as_ref().to_string())
-                        .collect()
-                }),
-                field,
-            )],
-            None => vec![],
+    /// Casts a name to the map key type, as Spark does for a string literal.
+    // TODO: Support other key types that Spark casts a string to (timestamp, binary and boolean).
+    fn map_key_from_name(&self, name: &str, key_type: &DataType) -> Option<expr::Expr> {
+        if matches!(
+            key_type,
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+        ) {
+            return Some(lit(name.to_string()));
+        }
+        // Trim whitespace and control characters before casting a string to a number or date.
+        let name = name.trim_matches(|c: char| c <= ' ' || c == '\u{7f}');
+        let key = lit(name.to_string());
+        let ansi_mode = self.config.ansi_mode;
+        match key_type {
+            DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 if !ansi_mode => {
+                legacy_integer_key(name, key_type).map(lit)
+            }
+            DataType::Date32 => {
+                Some(ScalarUDF::new_from_impl(Date::new(!ansi_mode)).call(vec![key]))
+            }
+            key_type if key_type.is_numeric() && ansi_mode => Some(cast(key, key_type.clone())),
+            key_type if key_type.is_numeric() => Some(try_cast(key, key_type.clone())),
+            _ => None,
         }
     }
 
@@ -586,8 +649,21 @@ impl PlanResolver<'_> {
     }
 }
 
+/// Spark's non-ANSI string cast of a name to an integer key.
+fn legacy_integer_key(name: &str, key_type: &DataType) -> Option<ScalarValue> {
+    let value = parse_spark_legacy_string_to_i64(name);
+    let key = match key_type {
+        DataType::Int8 => ScalarValue::Int8(value.and_then(|x| i8::try_from(x).ok())),
+        DataType::Int16 => ScalarValue::Int16(value.and_then(|x| i16::try_from(x).ok())),
+        DataType::Int32 => ScalarValue::Int32(value.and_then(|x| i32::try_from(x).ok())),
+        DataType::Int64 => ScalarValue::Int64(value),
+        _ => return None,
+    };
+    Some(key)
+}
+
 /// A qualifier matches a suffix of the relation name, including multipart namespaces.
-pub(super) fn qualifier_matches(
+pub(in crate::resolver) fn qualifier_matches(
     qualifier: Option<&Vec<String>>,
     target: Option<&TableReference>,
     case_sensitive: bool,

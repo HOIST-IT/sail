@@ -1,9 +1,12 @@
+// SPDX-License-Identifier: Apache-2.0
+
 pub mod action_schema;
 pub mod actions;
 pub mod checkpoint;
 pub mod checksum;
 pub mod error;
 pub mod fields;
+pub mod inspection;
 pub mod log;
 pub mod metadata;
 pub mod operation;

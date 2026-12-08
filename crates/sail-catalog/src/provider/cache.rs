@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -18,7 +20,7 @@ use crate::lakehouse::{
 use crate::provider::{
     AlterTableOptions, CatalogProvider, CreateDatabaseOptions, CreateTableMetadataRequirement,
     CreateTableOptions, CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropViewOptions,
-    Namespace,
+    Namespace, RegisteredIcebergSnapshot, StageTableOptions,
 };
 
 #[derive(Clone)]
@@ -275,12 +277,62 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         table: &str,
         options: CreateTableOptions,
     ) -> CatalogResult<TableStatus> {
-        let status = self.inner.create_table(database, table, options).await?;
-        if let Some(c) = self.table_cache.as_ref() {
+        let result = self.inner.create_table(database, table, options).await;
+        if matches!(result, Ok(_) | Err(CatalogError::CommitStateUnknown(_)))
+            && let Some(c) = self.table_cache.as_ref()
+        {
             let c: &Cache<Namespace, Vec<TableStatus>> = c;
             c.invalidate(database).await;
         }
-        Ok(status)
+        result
+    }
+
+    async fn register_iceberg_table(
+        &self,
+        database: &Namespace,
+        table: &str,
+        metadata_file: &str,
+    ) -> CatalogResult<Option<RegisteredIcebergSnapshot>> {
+        let result = self
+            .inner
+            .register_iceberg_table(database, table, metadata_file)
+            .await;
+        if let Some(cache) = &self.table_cache {
+            cache.invalidate(database).await;
+        }
+        result
+    }
+
+    async fn stage_table_replacement(
+        &self,
+        database: &Namespace,
+        table: &str,
+        options: StageTableOptions,
+    ) -> CatalogResult<sail_common_datafusion::catalog::TableReplacement> {
+        self.inner
+            .stage_table_replacement(database, table, options)
+            .await
+    }
+
+    async fn publish_table_replacement(
+        &self,
+        replacement: sail_common_datafusion::catalog::TableReplacement,
+        publication: crate::provider::TablePublication,
+    ) -> CatalogResult<()> {
+        let inner = self.inner.clone();
+        let cache = self.table_cache.clone();
+        // Cache invalidation is part of cancellation-safe finalization too.
+        tokio::spawn(async move {
+            let result = inner
+                .publish_table_replacement(replacement, publication)
+                .await;
+            if let Some(cache) = cache {
+                cache.invalidate_all();
+            }
+            result
+        })
+        .await
+        .map_err(|error| CatalogError::Internal(error.to_string()))?
     }
 
     fn create_table_metadata_requirement(
@@ -290,18 +342,22 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         self.inner.create_table_metadata_requirement(options)
     }
 
+    fn is_session_local(&self) -> bool {
+        self.inner.is_session_local()
+    }
+
     fn lakehouse_capabilities(&self) -> Vec<LakehouseCapability> {
         self.inner.lakehouse_capabilities()
     }
 
-    async fn resolve_lakehouse_table(
+    async fn get_lakehouse_table(
         &self,
         database: &Namespace,
         table: &str,
         request: ResolveLakehouseTableRequest,
-    ) -> CatalogResult<LakehouseResolvedTable> {
+    ) -> CatalogResult<(TableStatus, LakehouseResolvedTable)> {
         self.inner
-            .resolve_lakehouse_table(database, table, request)
+            .get_lakehouse_table(database, table, request)
             .await
     }
 
@@ -344,15 +400,22 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         table: &str,
         request: LakehouseCommitRequest,
     ) -> CatalogResult<LakehouseCommitOutcome> {
-        let outcome = self
-            .inner
-            .commit_lakehouse_table(database, table, request)
-            .await?;
-        if let Some(c) = self.table_cache.as_ref() {
-            let c: &Cache<Namespace, Vec<TableStatus>> = c;
-            c.invalidate(database).await;
-        }
-        Ok(outcome)
+        let inner = self.inner.clone();
+        let cache = self.table_cache.clone();
+        let database = database.clone();
+        let table = table.to_string();
+        tokio::spawn(async move {
+            let outcome = inner
+                .commit_lakehouse_table(&database, &table, request)
+                .await;
+            // Unknown outcomes may also have changed the authoritative table.
+            if let Some(cache) = cache {
+                cache.invalidate(&database).await;
+            }
+            outcome
+        })
+        .await
+        .map_err(|error| CatalogError::CommitStateUnknown(error.to_string().into()))?
     }
 
     async fn get_delta_ratified_commits(
@@ -363,6 +426,45 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
     ) -> CatalogResult<DeltaRatifiedCommitResponse> {
         self.inner
             .get_delta_ratified_commits(database, table, request)
+            .await
+    }
+
+    fn tracks_file_partitions(&self) -> bool {
+        self.inner.tracks_file_partitions()
+    }
+
+    async fn list_file_partitions(
+        &self,
+        database: &Namespace,
+        table: &str,
+        partition_values: &[Option<String>],
+    ) -> CatalogResult<Option<Vec<super::CatalogFilePartition>>> {
+        self.inner
+            .list_file_partitions(database, table, partition_values)
+            .await
+    }
+
+    async fn create_file_partitions(
+        &self,
+        database: &Namespace,
+        table: &str,
+        partitions: Vec<super::CreateFilePartitionOptions>,
+        if_not_exists: bool,
+    ) -> CatalogResult<()> {
+        self.inner
+            .create_file_partitions(database, table, partitions, if_not_exists)
+            .await
+    }
+
+    async fn drop_file_partitions(
+        &self,
+        database: &Namespace,
+        table: &str,
+        partition_values: Vec<Vec<String>>,
+        if_exists: bool,
+    ) -> CatalogResult<()> {
+        self.inner
+            .drop_file_partitions(database, table, partition_values, if_exists)
             .await
     }
 
@@ -426,12 +528,12 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         table: &str,
         options: AlterTableOptions,
     ) -> CatalogResult<()> {
-        self.inner.alter_table(database, table, options).await?;
+        let result = self.inner.alter_table(database, table, options).await;
         if let Some(c) = self.table_cache.as_ref() {
             let c: &Cache<Namespace, Vec<TableStatus>> = c;
             c.invalidate(database).await;
         }
-        Ok(())
+        result
     }
 
     async fn alter_table_with_schema(
@@ -441,14 +543,15 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         options: AlterTableOptions,
         schema: SchemaRef,
     ) -> CatalogResult<()> {
-        self.inner
+        let result = self
+            .inner
             .alter_table_with_schema(database, table, options, schema)
-            .await?;
+            .await;
         if let Some(c) = self.table_cache.as_ref() {
             let c: &Cache<Namespace, Vec<TableStatus>> = c;
             c.invalidate(database).await;
         }
-        Ok(())
+        result
     }
 
     async fn alter_table_atomically(
@@ -457,14 +560,15 @@ impl<P: CatalogProvider + ?Sized + 'static> CatalogProvider for CachingCatalogPr
         table: &str,
         options: Vec<AlterTableOptions>,
     ) -> CatalogResult<()> {
-        self.inner
+        let result = self
+            .inner
             .alter_table_atomically(database, table, options)
-            .await?;
+            .await;
         if let Some(c) = self.table_cache.as_ref() {
             let c: &Cache<Namespace, Vec<TableStatus>> = c;
             c.invalidate(database).await;
         }
-        Ok(())
+        result
     }
 
     async fn create_view(

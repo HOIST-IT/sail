@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use either::Either;
 use sail_common::spec;
 use sail_sql_parser::ast::expression::{AtomExpr, DuplicateTreatment, Expr, OrderByExpr};
@@ -265,6 +267,8 @@ fn from_ast_query_select(select: QuerySelect) -> SqlResult<spec::QueryPlan> {
         .map(|FromClause { from: _, tables }| tables.into_items().collect())
         .unwrap_or_default();
     let plan = from_ast_tables(tables)?;
+    // In Spark, lateral views belong to the `FROM` clause, so `WHERE` can refer to their columns.
+    let plan = query_plan_with_lateral_views(plan, lateral_views)?;
 
     let condition = r#where.map(
         |WhereClause {
@@ -278,11 +282,12 @@ fn from_ast_query_select(select: QuerySelect) -> SqlResult<spec::QueryPlan> {
         plan
     };
 
-    let plan = query_plan_with_lateral_views(plan, lateral_views)?;
-
     let projection = projection
         .into_items()
-        .map(from_ast_named_expression)
+        .map(|x| {
+            from_ast_named_expression(x)
+                .map(|x| x.with_projection_item_cast_naming(spec::CastNaming::SqlProjectionItem))
+        })
         .collect::<SqlResult<_>>()?;
 
     let group_by = group_by
@@ -698,7 +703,11 @@ fn query_plan_with_table_modifier(
                 .into_items()
                 .map(from_ast_named_expression)
                 .collect::<SqlResult<Vec<_>>>()?;
-            let columns = from_ast_identifier_list(columns)?
+            let columns = match columns {
+                Either::Left(Ident { value, .. }) => vec![value.into()],
+                Either::Right(x @ IdentList { .. }) => from_ast_identifier_list(x)?,
+            };
+            let columns = columns
                 .into_iter()
                 .map(|c| spec::Expr::UnresolvedAttribute {
                     name: spec::ObjectName::bare(c),

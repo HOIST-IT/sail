@@ -1,14 +1,4 @@
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// SPDX-License-Identifier: Apache-2.0
 
 use std::sync::Arc;
 
@@ -19,6 +9,7 @@ use datafusion::physical_expr::{LexOrdering, PhysicalExpr, PhysicalSortExpr};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use sail_common_datafusion::catalog::CatalogPartitionField;
+use sail_common_datafusion::command::CommandOutput;
 use sail_common_datafusion::datasource::PhysicalSinkMode;
 use url::Url;
 
@@ -26,6 +17,7 @@ use crate::operations::SnapshotUpdateKind;
 use crate::physical_plan::write_context::IcebergWriteContext;
 use crate::physical_plan::writer_exec::IcebergWriterExec;
 use crate::physical_plan::writer_options::IcebergWriterExecOptions;
+use crate::wap::SnapshotCommitTarget;
 
 pub struct IcebergTableConfig {
     pub table_url: Url,
@@ -36,13 +28,17 @@ pub struct IcebergTableConfig {
 }
 
 pub struct IcebergPlanBuilder<'a> {
+    output: CommandOutput,
     input: Arc<dyn ExecutionPlan>,
     table_config: IcebergTableConfig,
     sink_mode: PhysicalSinkMode,
     sort_order: Option<Vec<PhysicalSortExpr>>,
+    commit_target: SnapshotCommitTarget,
     expected_snapshot_id: Option<Option<i64>>,
+    table_replacement: Option<crate::operations::replacement::IcebergTableReplacement>,
     removed_data_file_paths: Vec<String>,
     dynamic_partition_overwrite: bool,
+    overwrite_filter: Option<crate::operations::conflict::OverwriteFilter>,
     preserve_input_partitions: bool,
     #[expect(unused)]
     session: &'a dyn Session,
@@ -57,16 +53,38 @@ impl<'a> IcebergPlanBuilder<'a> {
         session: &'a dyn Session,
     ) -> Self {
         Self {
+            output: CommandOutput::Count,
             input,
             table_config,
             sink_mode,
             sort_order,
+            commit_target: SnapshotCommitTarget::default(),
             expected_snapshot_id: None,
+            table_replacement: None,
             removed_data_file_paths: Vec::new(),
             dynamic_partition_overwrite: false,
+            overwrite_filter: None,
             preserve_input_partitions: false,
             session,
         }
+    }
+
+    pub fn with_table_replacement(
+        mut self,
+        replacement: Option<crate::operations::replacement::IcebergTableReplacement>,
+    ) -> Self {
+        self.table_replacement = replacement;
+        self
+    }
+
+    pub fn with_output(mut self, output: CommandOutput) -> Self {
+        self.output = output;
+        self
+    }
+
+    pub fn with_commit_target(mut self, commit_target: SnapshotCommitTarget) -> Self {
+        self.commit_target = commit_target;
+        self
     }
 
     pub fn with_expected_snapshot_id(mut self, expected_snapshot_id: Option<Option<i64>>) -> Self {
@@ -81,6 +99,14 @@ impl<'a> IcebergPlanBuilder<'a> {
 
     pub fn with_dynamic_partition_overwrite(mut self, enabled: bool) -> Self {
         self.dynamic_partition_overwrite = enabled;
+        self
+    }
+
+    pub fn with_overwrite_filter(
+        mut self,
+        overwrite_filter: Option<crate::operations::conflict::OverwriteFilter>,
+    ) -> Self {
+        self.overwrite_filter = overwrite_filter;
         self
     }
 
@@ -236,9 +262,13 @@ impl<'a> IcebergPlanBuilder<'a> {
                 self.table_config.options.lakehouse_table.clone(),
                 snapshot_update_kind,
             )
+            .with_output(self.output)
+            .with_commit_target(self.commit_target.clone())
+            .with_table_replacement(self.table_replacement.clone())
             .with_expected_snapshot_id(self.expected_snapshot_id)
             .with_removed_data_file_paths(self.removed_data_file_paths.clone())
-            .with_dynamic_partition_overwrite(self.dynamic_partition_overwrite),
+            .with_dynamic_partition_overwrite(self.dynamic_partition_overwrite)
+            .with_overwrite_filter(self.overwrite_filter.clone()),
         ))
     }
 }

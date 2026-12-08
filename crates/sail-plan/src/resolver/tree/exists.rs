@@ -1,9 +1,10 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use std::collections::BTreeSet;
 use std::mem;
 use std::sync::Arc;
 
-use datafusion::functions::core::expr_fn::coalesce;
-use datafusion::functions_aggregate::expr_fn::count;
+use datafusion::functions_nested::expr_fn::{array_element, make_array};
 use datafusion::optimizer::decorrelate::PullUpCorrelatedExpr;
 use datafusion_common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion, TreeNodeRewriter,
@@ -11,15 +12,41 @@ use datafusion_common::tree_node::{
 use datafusion_common::{Column, Result, not_impl_err, plan_datafusion_err};
 use datafusion_expr::logical_plan::{FetchType, SkipType};
 use datafusion_expr::utils::{conjunction, split_conjunction};
-use datafusion_expr::{Expr, JoinType, LogicalPlan, LogicalPlanBuilder, expr_fn, ident, lit};
+use datafusion_expr::{
+    Expr, JoinType, LogicalPlan, LogicalPlanBuilder, ScalarUDF, expr_fn, ident, lit,
+};
 use sail_common_datafusion::literal::{LiteralEvaluator, LiteralValue};
+use sail_function::scalar::conditional::coalesce::CoalesceFunc;
+use sail_logical_optimizer::{exists_by_count, pull_up_correlated_filters_in_predicate_subquery};
 
 use crate::resolver::state::PlanResolverState;
 use crate::resolver::tree::{PlanRewriter, empty_logical_plan};
+use crate::shared_cte::{CteReference, exists_in_plan_or_cte_definitions};
 
 pub(crate) struct ExistsRewriter<'s> {
     plan: LogicalPlan,
     state: &'s mut PlanResolverState,
+}
+
+/// Pulling up a filter can add a correlation column to a projection below a join.
+/// Refresh the join output before the DataFusion rewriter visits its parent.
+struct PredicatePullUp<'a>(&'a mut PullUpCorrelatedExpr);
+
+impl TreeNodeRewriter for PredicatePullUp<'_> {
+    type Node = LogicalPlan;
+
+    fn f_down(&mut self, plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+        self.0.f_down(plan)
+    }
+
+    fn f_up(&mut self, plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+        let plan = if matches!(plan, LogicalPlan::Join(_)) && !self.0.join_filters.is_empty() {
+            plan.recompute_schema()?
+        } else {
+            plan
+        };
+        self.0.f_up(plan)
+    }
 }
 
 impl<'s> PlanRewriter<'s> for ExistsRewriter<'s> {
@@ -27,8 +54,8 @@ impl<'s> PlanRewriter<'s> for ExistsRewriter<'s> {
         Self { plan, state }
     }
 
-    fn into_plan(self) -> LogicalPlan {
-        self.plan
+    fn into_plan(self) -> Result<LogicalPlan> {
+        Ok(self.plan)
     }
 }
 
@@ -36,6 +63,112 @@ impl TreeNodeRewriter for ExistsRewriter<'_> {
     type Node = Expr;
 
     fn f_up(&mut self, expr: Expr) -> Result<Transformed<Expr>> {
+        if let Expr::InSubquery(query) = expr {
+            let inner = query.subquery.subquery;
+            if inner.schema().fields().len() != 1 {
+                return Err(plan_datafusion_err!(
+                    "IN subquery must return exactly one column"
+                ));
+            }
+            let column = inner
+                .schema()
+                .columns()
+                .into_iter()
+                .next()
+                .ok_or_else(|| plan_datafusion_err!("IN subquery has no output"))?;
+            if inner.all_out_ref_exprs().is_empty() {
+                // Evaluate an uncorrelated RHS in full before testing membership.
+                // In particular, its scalar aggregate must retain its empty-input row.
+                let alias = self.state.register_field_name("");
+                let equal =
+                    Expr::Column(Column::new(Some(alias.clone()), column.name)).eq(*query.expr);
+                let predicate = if query.negated {
+                    equal.clone().or(equal.is_null())
+                } else {
+                    equal
+                };
+                let inner = LogicalPlanBuilder::from(inner)
+                    .alias(alias.clone())?
+                    .build()?;
+                let result = self.mark_join(inner, predicate, alias)?;
+                return Ok(Transformed::yes(if query.negated {
+                    !result
+                } else {
+                    result
+                }));
+            }
+            if Self::scalar_aggregate_has_filter(&inner) == Some(false) {
+                // A global aggregate produces exactly one row even when its
+                // correlated input is empty. Let scalar decorrelation preserve
+                // that row before applying the membership comparison.
+                let equal = (*query.expr).eq(expr_fn::scalar_subquery(inner));
+                return Ok(Transformed::yes(ScalarUDF::from(CoalesceFunc::new()).call(
+                    vec![if query.negated { !equal } else { equal }, lit(false)],
+                )));
+            }
+            if Self::scalar_aggregate_has_filter(&inner) == Some(true) {
+                // A scalar subquery uses NULL both for a missing row and for
+                // a null value. A singleton array distinguishes HAVING's rejected
+                // rows (NULL) from retained null values ([NULL]). Use DataFusion's
+                // nullable make_array result so scalar-subquery nullability does
+                // not let simplification discard the missing-row check.
+                let packed = make_array(vec![Expr::Column(column)]);
+                let inner = LogicalPlanBuilder::from(inner)
+                    .project(vec![packed])?
+                    .build()?;
+                let field = self.state.register_field_name("");
+                let mut expressions = self
+                    .plan
+                    .schema()
+                    .columns()
+                    .into_iter()
+                    .map(Expr::Column)
+                    .collect::<Vec<_>>();
+                expressions.push(expr_fn::scalar_subquery(Arc::new(inner)).alias(&field));
+                let input = mem::replace(&mut self.plan, empty_logical_plan());
+                self.plan = LogicalPlanBuilder::from(input)
+                    .project(expressions)?
+                    .build()?;
+                let packed = ident(field);
+                let value = array_element(packed.clone(), lit(1_i64));
+                let equal = (*query.expr).eq(value);
+                return Ok(Transformed::yes(
+                    datafusion_expr::when(packed.is_null(), lit(query.negated)).otherwise(
+                        ScalarUDF::from(CoalesceFunc::new())
+                            .call(vec![if query.negated { !equal } else { equal }, lit(false)]),
+                    )?,
+                ));
+            }
+            let outer = query
+                .expr
+                .transform_up(|expr| {
+                    if let Expr::Column(column) = expr {
+                        let (_, field) = self.plan.schema().qualified_field_from_column(&column)?;
+                        Ok(Transformed::yes(Expr::OuterReferenceColumn(
+                            field.clone(),
+                            column,
+                        )))
+                    } else {
+                        Ok(Transformed::no(expr))
+                    }
+                })?
+                .data;
+            let equal = Expr::Column(column).eq(outer);
+            // Spark projects IN as an existence test. NOT IN additionally excludes
+            // rows whose comparison can be unknown because either operand is null.
+            let predicate = if query.negated {
+                equal.clone().or(equal.is_null())
+            } else {
+                equal
+            };
+            let result = self
+                .correlated_exists(LogicalPlanBuilder::from(inner).filter(predicate)?.build()?)?;
+            return Ok(Transformed::yes(if query.negated {
+                !result
+            } else {
+                result
+            }));
+        }
         let Expr::Exists(exists) = expr else {
             return Ok(Transformed::no(expr));
         };
@@ -57,38 +190,60 @@ impl TreeNodeRewriter for ExistsRewriter<'_> {
 }
 
 impl ExistsRewriter<'_> {
+    /// Returns whether the rewrite of a correlated EXISTS subquery stops in the plan,
+    /// without a decision from an aggregation or a limit at the top of the plan
+    /// that does not depend on the rows of its input.
+    fn stops_in(plan: &LogicalPlan) -> bool {
+        match plan {
+            LogicalPlan::Projection(projection) => Self::stops_in(&projection.input),
+            LogicalPlan::SubqueryAlias(alias) => Self::stops_in(&alias.input),
+            LogicalPlan::Sort(sort) => Self::stops_in(&sort.input),
+            LogicalPlan::Aggregate(aggregate) => !aggregate.group_expr.is_empty(),
+            LogicalPlan::Limit(limit) => {
+                if matches!(limit.get_fetch_type(), Ok(FetchType::Literal(Some(0)))) {
+                    false
+                } else if matches!(limit.get_skip_type(), Ok(SkipType::Literal(0))) {
+                    Self::stops_in(&limit.input)
+                } else {
+                    // The rows are counted after skipping some of them.
+                    true
+                }
+            }
+            LogicalPlan::TableScan(scan) => match CteReference::try_from_scan(scan) {
+                Some(reference) => Self::stops_in(reference.definition().resolved()),
+                None => true,
+            },
+            _ => true,
+        }
+    }
+
+    /// Returns the plan in which the bounds of each limit are integer literals.
+    fn literal_limits(plan: LogicalPlan) -> Result<LogicalPlan> {
+        plan.transform_up(|plan| {
+            let LogicalPlan::Limit(mut limit) = plan else {
+                return Ok(Transformed::no(plan));
+            };
+            let evaluator = LiteralEvaluator::new();
+            for bound in [&mut limit.skip, &mut limit.fetch].into_iter().flatten() {
+                if bound.is_volatile() {
+                    return Err(plan_datafusion_err!("LIMIT/OFFSET must be constant"));
+                }
+                let value = evaluator.evaluate(bound)?;
+                **bound = lit(LiteralValue(&value).try_to_i64()?);
+            }
+            Ok(Transformed::yes(LogicalPlan::Limit(limit)))
+        })
+        .data()
+    }
+
     fn count_rows(&mut self, query: LogicalPlan, skip: usize) -> Result<Expr> {
         let output = self.state.register_field_name("");
-        let skip = i64::try_from(skip).map_err(|error| plan_datafusion_err!("{error}"))?;
-        // COUNT produces one non-null result even when the subquery has no rows.
-        let query = LogicalPlanBuilder::from(query)
-            .aggregate(Vec::<Expr>::new(), vec![count(lit(1_i64)).alias(&output)])?
-            .project(vec![ident(output).gt(lit(skip))])?
-            .build()?;
-        Self::validate_correlated_operators(&query)?;
-        Ok(coalesce(vec![
-            expr_fn::scalar_subquery(Arc::new(query)),
-            lit(false),
-        ]))
+        exists_by_count(query, skip, &output, Self::validate_correlated_operators)
     }
 
     fn correlated_exists(&mut self, query: LogicalPlan) -> Result<Expr> {
-        let mut query = query
-            .transform_up(|plan| {
-                let LogicalPlan::Limit(mut limit) = plan else {
-                    return Ok(Transformed::no(plan));
-                };
-                let evaluator = LiteralEvaluator::new();
-                for bound in [&mut limit.skip, &mut limit.fetch].into_iter().flatten() {
-                    if bound.is_volatile() {
-                        return Err(plan_datafusion_err!("LIMIT/OFFSET must be constant"));
-                    }
-                    let value = evaluator.evaluate(bound)?;
-                    **bound = lit(LiteralValue(&value).try_to_i64()?);
-                }
-                Ok(Transformed::yes(LogicalPlan::Limit(limit)))
-            })
-            .data()?;
+        let mut query =
+            Self::literal_limits(pull_up_correlated_filters_in_predicate_subquery(query)?.data)?;
         let query = loop {
             query = match query {
                 LogicalPlan::Projection(projection) => Arc::unwrap_or_clone(projection.input),
@@ -104,13 +259,17 @@ impl ExistsRewriter<'_> {
                     match limit.get_skip_type()? {
                         SkipType::Literal(0) => Arc::unwrap_or_clone(limit.input),
                         SkipType::Literal(skip) => {
-                            if Self::is_scalar_aggregate(&limit.input) {
+                            if Self::scalar_aggregate_has_filter(&limit.input).is_some() {
                                 return Ok(lit(false));
                             }
-                            if limit.input.exists(|plan| {
-                                Ok(matches!(plan, LogicalPlan::Aggregate(aggregate) if aggregate.group_expr.is_empty()))
+                            if exists_in_plan_or_cte_definitions(&limit.input, &mut |plan| {
+                                Ok(
+                                    matches!(plan, LogicalPlan::Aggregate(aggregate) if aggregate.group_expr.is_empty()),
+                                )
                             })? {
-                                return not_impl_err!("projected correlated EXISTS with OFFSET over nested scalar aggregation");
+                                return not_impl_err!(
+                                    "projected correlated EXISTS with OFFSET over nested scalar aggregation"
+                                );
                             }
                             return self.count_rows(Arc::unwrap_or_clone(limit.input), skip);
                         }
@@ -121,10 +280,25 @@ impl ExistsRewriter<'_> {
                         }
                     }
                 }
+                // The rewrite looks at a CTE reference as at its definition, except that
+                // a reference to a volatile definition is kept when the rewrite would
+                // stop in the definition, so that it reads the evaluation of the other
+                // references.
+                LogicalPlan::TableScan(scan) => match CteReference::try_from_scan(&scan) {
+                    Some(reference)
+                        if !(reference.definition().volatile()
+                            && Self::stops_in(reference.definition().resolved())) =>
+                    {
+                        Self::literal_limits(reference.definition().resolved().as_ref().clone())?
+                    }
+                    _ => break LogicalPlan::TableScan(scan),
+                },
                 query => break query,
             };
         };
         // Pulling these operators above correlation would change empty-input semantics.
+        // The definition of a CTE reference does not refer to the outer query, so the
+        // correlation is not pulled up through it.
         if query.exists(|plan| {
             Ok(match plan {
                 LogicalPlan::Aggregate(aggregate) => aggregate.group_expr.is_empty(),
@@ -141,7 +315,7 @@ impl ExistsRewriter<'_> {
         }
         Self::validate_correlated_operators(&query)?;
         let mut pull_up = PullUpCorrelatedExpr::new();
-        let query = query.rewrite(&mut pull_up).data()?;
+        let query = query.rewrite(&mut PredicatePullUp(&mut pull_up)).data()?;
         if !pull_up.can_pull_up {
             return not_impl_err!("projected EXISTS with unsupported correlation");
         }
@@ -157,17 +331,22 @@ impl ExistsRewriter<'_> {
                 Expr::Column(column) if columns.contains(&column) => Ok(Transformed::yes(
                     Expr::Column(Column::new(Some(alias.clone()), column.name)),
                 )),
+                Expr::OuterReferenceColumn(_, column) => Ok(Transformed::yes(Expr::Column(column))),
                 expr => Ok(Transformed::no(expr)),
             })
             .data()?;
         let query = LogicalPlanBuilder::from(query)
             .alias(alias.clone())?
             .build()?;
+        self.mark_join(query, predicate, alias)
+    }
+
+    fn mark_join(&mut self, query: LogicalPlan, predicate: Expr, alias: String) -> Result<Expr> {
         let input = mem::replace(&mut self.plan, empty_logical_plan());
         self.plan = LogicalPlanBuilder::from(input)
             .join_on(query, JoinType::LeftMark, Some(predicate))?
             .build()?;
-        Ok(coalesce(vec![
+        Ok(ScalarUDF::from(CoalesceFunc::new()).call(vec![
             Expr::Column(Column::new(Some(alias), "mark")),
             lit(false),
         ]))
@@ -216,13 +395,19 @@ impl ExistsRewriter<'_> {
         Ok(())
     }
 
-    fn is_scalar_aggregate(query: &LogicalPlan) -> bool {
+    /// Identify a scalar aggregate and whether a filter can remove its output row.
+    fn scalar_aggregate_has_filter(query: &LogicalPlan) -> Option<bool> {
         match query {
-            LogicalPlan::Projection(projection) => Self::is_scalar_aggregate(&projection.input),
-            LogicalPlan::SubqueryAlias(alias) => Self::is_scalar_aggregate(&alias.input),
-            LogicalPlan::Sort(sort) => Self::is_scalar_aggregate(&sort.input),
-            LogicalPlan::Aggregate(aggregate) => aggregate.group_expr.is_empty(),
-            _ => false,
+            LogicalPlan::Projection(projection) => {
+                Self::scalar_aggregate_has_filter(&projection.input)
+            }
+            LogicalPlan::SubqueryAlias(alias) => Self::scalar_aggregate_has_filter(&alias.input),
+            LogicalPlan::Sort(sort) => Self::scalar_aggregate_has_filter(&sort.input),
+            LogicalPlan::Filter(filter) => {
+                Self::scalar_aggregate_has_filter(&filter.input).map(|_| true)
+            }
+            LogicalPlan::Aggregate(aggregate) => aggregate.group_expr.is_empty().then_some(false),
+            _ => None,
         }
     }
 }

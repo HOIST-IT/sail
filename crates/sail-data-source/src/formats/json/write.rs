@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -36,5 +38,16 @@ impl WriteFormat for JsonWriteFormat {
         format
             .create_writer_physical_plan(input.input, ctx, input.sink, input.sort_order)
             .await
+    }
+
+    fn catalog_write_options(&self) -> Vec<(String, String)> {
+        let compression = crate::listing::catalog_commit::resolve_write_compression(
+            self.options
+                .clone()
+                .into_table_options()
+                .map(|o| o.compression),
+            &self.options.compression,
+        );
+        vec![("compression".to_string(), compression)]
     }
 }
