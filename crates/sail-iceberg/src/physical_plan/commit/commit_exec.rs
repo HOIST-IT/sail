@@ -155,7 +155,7 @@ fn initializes_catalog_metadata_pointer(
 /// Without an expected snapshot, asking for an empty snapshot only publishes a commit that
 /// would be skipped; a commit that publishes anyway keeps its own kind and summary.
 /// An insert-only MERGE commits as an append, so its writer's action summary tells it apart
-/// from a write.
+/// from a write. Every other row-level command commits with a row-level kind.
 fn empty_commit_is_controlled(
     snapshot_update_kind: SnapshotUpdateKind,
     row_level_operation: Option<IcebergOperation>,
@@ -163,15 +163,13 @@ fn empty_commit_is_controlled(
     caller_expected_snapshot_id: Option<i64>,
     publish_empty_snapshot: bool,
 ) -> bool {
-    let row_level = matches!(
-        row_level_operation,
-        Some(IcebergOperation::Update | IcebergOperation::Delete | IcebergOperation::Merge)
-    ) || matches!(
-        snapshot_update_kind,
-        SnapshotUpdateKind::Truncate
-            | SnapshotUpdateKind::RowDelta
-            | SnapshotUpdateKind::RowLevelRewrite
-    );
+    let row_level = matches!(row_level_operation, Some(IcebergOperation::Merge))
+        || matches!(
+            snapshot_update_kind,
+            SnapshotUpdateKind::Truncate
+                | SnapshotUpdateKind::RowDelta
+                | SnapshotUpdateKind::RowLevelRewrite
+        );
     (caller_expected_snapshot_id.is_some() && (skips_empty_commit || row_level))
         || (publish_empty_snapshot && skips_empty_commit)
 }
