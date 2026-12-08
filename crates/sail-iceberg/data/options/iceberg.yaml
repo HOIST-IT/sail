@@ -138,6 +138,22 @@
   # Prefix options are extracted by the Iceberg resolver, not exact-key generation.
   origins: []
 
+- key: caller_expected_snapshot_id
+  description: |
+    Require the snapshot the write commits on to be this positive snapshot ID, when the write
+    is planned and again at commit. Each overrides the session setting
+    spark.sail.iceberg.expected-snapshot-id.
+  default:
+    value: ""
+    parser: crate::options::parse_optional_expected_snapshot_id
+  supported: true
+  rust_type: "Option<i64>"
+  scopes: [write]
+  origins:
+    - type: option
+      keys: [expected-snapshot-id]
+      parser: crate::options::parse_expected_snapshot_id
+
 - key: overwrite_mode
   description: Select overwrite mode.
   default:

@@ -1390,6 +1390,8 @@ message IcebergCommitExecNode {
   // Whether the target branch may be auto-created if missing (e.g. spark.wap.branch).
   bool create_branch_if_missing = 14;
   optional IcebergOverwriteFilter overwrite_filter = 15;
+  // The snapshot the caller of the write requires the commit target to be at.
+  optional int64 caller_expected_snapshot_id = 16;
 }
 
 message IcebergOverwriteFilter {

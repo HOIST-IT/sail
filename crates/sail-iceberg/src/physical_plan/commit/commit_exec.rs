@@ -17,7 +17,7 @@ use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, Partitioning,
     PlanProperties, SendableRecordBatchStream,
 };
-use datafusion_common::{DataFusionError, Result, internal_err};
+use datafusion_common::{DataFusionError, Result, internal_err, plan_err};
 use futures::StreamExt;
 use futures::stream::once;
 use object_store::ObjectStoreExt;
@@ -161,6 +161,10 @@ pub struct IcebergCommitExec {
     snapshot_update_kind: SnapshotUpdateKind,
     commit_target: SnapshotCommitTarget,
     expected_snapshot_id: Option<Option<i64>>,
+    /// The snapshot the caller of the write requires the commit target to be at. Unlike
+    /// `expected_snapshot_id`, which Sail plans for its own validation, it is always a
+    /// requirement of the commit.
+    caller_expected_snapshot_id: Option<i64>,
     table_replacement: Option<crate::operations::replacement::IcebergTableReplacement>,
     removed_data_file_paths: Vec<String>,
     dynamic_partition_overwrite: bool,
@@ -194,6 +198,7 @@ impl IcebergCommitExec {
             snapshot_update_kind,
             commit_target: SnapshotCommitTarget::default(),
             expected_snapshot_id: None,
+            caller_expected_snapshot_id: None,
             table_replacement: None,
             removed_data_file_paths: Vec::new(),
             dynamic_partition_overwrite: false,
@@ -243,6 +248,11 @@ impl IcebergCommitExec {
 
     pub fn with_expected_snapshot_id(mut self, expected_snapshot_id: Option<Option<i64>>) -> Self {
         self.expected_snapshot_id = expected_snapshot_id;
+        self
+    }
+
+    pub fn with_caller_expected_snapshot_id(mut self, snapshot_id: Option<i64>) -> Self {
+        self.caller_expected_snapshot_id = snapshot_id;
         self
     }
 
@@ -312,6 +322,10 @@ impl IcebergCommitExec {
 
     pub fn expected_snapshot_id(&self) -> Option<Option<i64>> {
         self.expected_snapshot_id
+    }
+
+    pub fn caller_expected_snapshot_id(&self) -> Option<i64> {
+        self.caller_expected_snapshot_id
     }
 
     fn apply_schema_update(table_meta: &mut TableMetadata, new_schema: IcebergSchema) {
@@ -731,6 +745,7 @@ impl ExecutionPlan for IcebergCommitExec {
         )
         .with_commit_target(self.commit_target.clone())
         .with_expected_snapshot_id(self.expected_snapshot_id)
+        .with_caller_expected_snapshot_id(self.caller_expected_snapshot_id)
         .with_table_replacement(self.table_replacement.clone())
         .with_removed_data_file_paths(self.removed_data_file_paths.clone())
         .with_dynamic_partition_overwrite(self.dynamic_partition_overwrite)
@@ -770,6 +785,13 @@ impl ExecutionPlan for IcebergCommitExec {
             );
         }
 
+        let caller_expected_snapshot_id = self.caller_expected_snapshot_id;
+        if caller_expected_snapshot_id.is_some_and(|snapshot_id| snapshot_id <= 0) {
+            return plan_err!("Iceberg expected snapshot ID must be a positive integer");
+        }
+        if caller_expected_snapshot_id.is_some() && self.table_replacement.is_some() {
+            return plan_err!("Iceberg expected snapshot ID cannot be used to replace a table");
+        }
         let input_stream = self.input.execute(0, Arc::clone(&context))?;
 
         let table_url = self.table_url.clone();
@@ -867,6 +889,13 @@ impl ExecutionPlan for IcebergCommitExec {
             if !uses_conflict_validation
                 && let Some(requirement) =
                     expected_snapshot_requirement(expected_snapshot_id, &commit_target)
+                && !commit_info.requirements.contains(&requirement)
+            {
+                commit_info.requirements.push(requirement);
+            }
+            // The caller's expectation holds even where Sail validates conflicts instead.
+            if let Some(requirement) =
+                expected_snapshot_requirement(caller_expected_snapshot_id.map(Some), &commit_target)
                 && !commit_info.requirements.contains(&requirement)
             {
                 commit_info.requirements.push(requirement);
@@ -2855,6 +2884,191 @@ mod tests {
                 .head(&task_file_path)
                 .await
                 .expect("successfully committed task file");
+        });
+    }
+
+    /// An unpartitioned path table in memory that starts with no snapshot.
+    struct MemoryTable {
+        url: Url,
+        memory: Arc<object_store::memory::InMemory>,
+        context: SessionContext,
+    }
+
+    impl MemoryTable {
+        async fn create(name: &str) -> Self {
+            let url = Url::parse(&format!("file:///tmp/{name}/")).expect("table URL");
+            let memory = Arc::new(object_store::memory::InMemory::new());
+            let store: Arc<dyn ObjectStore> = memory.clone();
+            let store_ctx = StoreContext::new(store, &url).expect("store context");
+            let schema = IcebergSchema::builder()
+                .with_fields([Arc::new(NestedField::required(
+                    1,
+                    "id",
+                    Type::Primitive(PrimitiveType::Int),
+                ))])
+                .build()
+                .expect("schema");
+            crate::operations::bootstrap::bootstrap_empty_table_metadata(
+                &url,
+                &store_ctx,
+                schema,
+                PartitionSpec::unpartitioned_spec(),
+                &Self::properties(),
+                NewTableMetadataStyle::Hadoop,
+            )
+            .await
+            .expect("bootstrap metadata");
+            let context = SessionContext::new();
+            context.runtime_env().register_object_store(
+                &Url::parse("file:///").expect("file store URL"),
+                memory.clone(),
+            );
+            Self {
+                url,
+                memory,
+                context,
+            }
+        }
+
+        fn properties() -> Vec<(String, String)> {
+            vec![("format-version".to_string(), "2".to_string())]
+        }
+
+        /// Writer output that adds the data file at `path`, or no file at all.
+        fn writer_output(&self, path: Option<&str>) -> Arc<dyn ExecutionPlan> {
+            let schema = iceberg_action_schema().expect("action schema");
+            let files = path
+                .map(|path| {
+                    let mut file = partitioned_data_file(path, 0, 0);
+                    file.partition.clear();
+                    vec![file]
+                })
+                .unwrap_or_default();
+            let row_count = files.len() as u64;
+            let batch = datafusion::arrow::compute::concat_batches(
+                &schema,
+                &[
+                    encode_add_data_files(files).expect("add action"),
+                    encode_commit_meta(CommitMeta {
+                        table_uri: self.url.to_string(),
+                        row_count,
+                        table_properties: Self::properties(),
+                        ..Default::default()
+                    })
+                    .expect("commit metadata"),
+                ],
+            )
+            .expect("writer actions");
+            MemorySourceConfig::try_new_exec(&[vec![batch]], schema, None).expect("writer output")
+        }
+
+        fn commit(&self, path: Option<&str>, kind: SnapshotUpdateKind) -> IcebergCommitExec {
+            IcebergCommitExec::new(self.writer_output(path), self.url.clone(), None, kind)
+        }
+
+        async fn run(&self, commit: IcebergCommitExec) -> Result<Vec<RecordBatch>> {
+            commit
+                .execute(0, self.context.task_ctx())?
+                .try_collect::<Vec<_>>()
+                .await
+        }
+
+        async fn metadata(&self) -> TableMetadata {
+            let store: Arc<dyn ObjectStore> = self.memory.clone();
+            let location = crate::table::find_latest_metadata_file(&store, &self.url)
+                .await
+                .expect("metadata location");
+            let bytes = load_metadata_file_bytes(&store, &location)
+                .await
+                .expect("metadata bytes");
+            TableMetadata::from_json(&bytes).expect("table metadata")
+        }
+
+        async fn current_snapshot_id(&self) -> i64 {
+            self.metadata()
+                .await
+                .current_snapshot_id
+                .expect("current snapshot")
+        }
+    }
+
+    #[test]
+    fn caller_expected_snapshot_is_required_at_commit() {
+        futures::executor::block_on(async {
+            let table = MemoryTable::create("caller-expected-snapshot").await;
+            table
+                .run(table.commit(Some("data/a.parquet"), SnapshotUpdateKind::FastAppend))
+                .await
+                .expect("first append");
+            let planned = table.current_snapshot_id().await;
+            table
+                .run(
+                    table
+                        .commit(Some("data/b.parquet"), SnapshotUpdateKind::FastAppend)
+                        .with_caller_expected_snapshot_id(Some(planned)),
+                )
+                .await
+                .expect("an append on the expected snapshot commits");
+            let committed = table.metadata().await;
+            let current = committed.current_snapshot_id.expect("current snapshot");
+            assert_ne!(current, planned);
+
+            let error = table
+                .run(
+                    table
+                        .commit(Some("data/c.parquet"), SnapshotUpdateKind::FastAppend)
+                        .with_caller_expected_snapshot_id(Some(planned)),
+                )
+                .await
+                .expect_err("an append on a superseded snapshot must fail");
+            assert!(
+                error.to_string().contains(&format!(
+                    "Iceberg commit failed: reference 'main' expected snapshot Some({planned}) but found Some({current})"
+                )),
+                "{error}"
+            );
+            assert_eq!(table.metadata().await.snapshots, committed.snapshots);
+        });
+    }
+
+    #[test]
+    fn caller_expected_snapshot_holds_where_sail_validates_conflicts() {
+        futures::executor::block_on(async {
+            let table = MemoryTable::create("caller-expected-snapshot-overwrite").await;
+            table
+                .run(table.commit(Some("data/a.parquet"), SnapshotUpdateKind::FastAppend))
+                .await
+                .expect("first append");
+            let stale = table.current_snapshot_id().await;
+            table
+                .run(table.commit(Some("data/b.parquet"), SnapshotUpdateKind::FastAppend))
+                .await
+                .expect("second append");
+            let current = table.current_snapshot_id().await;
+            // Planned on the current snapshot, so Sail's own validation finds no conflict.
+            let overwrite = || {
+                table
+                    .commit(Some("data/c.parquet"), SnapshotUpdateKind::CopyOnWrite)
+                    .with_dynamic_partition_overwrite(true)
+                    .with_expected_snapshot_id(Some(Some(current)))
+            };
+
+            let error = table
+                .run(overwrite().with_caller_expected_snapshot_id(Some(stale)))
+                .await
+                .expect_err("the caller expects a superseded snapshot");
+            assert!(
+                error.to_string().contains(&format!(
+                    "expected snapshot Some({stale}) but found Some({current})"
+                )),
+                "{error}"
+            );
+            assert_eq!(table.current_snapshot_id().await, current);
+            table
+                .run(overwrite().with_caller_expected_snapshot_id(Some(current)))
+                .await
+                .expect("the overwrite commits on the expected snapshot");
+            assert_ne!(table.current_snapshot_id().await, current);
         });
     }
 }

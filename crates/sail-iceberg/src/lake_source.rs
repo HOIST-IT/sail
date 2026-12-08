@@ -987,6 +987,25 @@ pub(crate) async fn plan_iceberg_write(
     let variant_shredding_option_presence =
         IcebergWriterExecOptions::variant_shredding_option_presence(&clean_options);
     let iceberg_options = IcebergWriteOptions::resolve(ctx, clean_options)?;
+    let caller_expected_snapshot_id = iceberg_options.caller_expected_snapshot_id;
+    if caller_expected_snapshot_id.is_some() {
+        // Each of these writes either skips its commit or commits without requirements,
+        // so it could not check the snapshot it was asked to expect.
+        if matches!(
+            mode,
+            PhysicalSinkMode::ErrorIfExists | PhysicalSinkMode::IgnoreIfExists
+        ) {
+            return plan_err!(
+                "Iceberg expected snapshot ID cannot be used with ErrorIfExists or IgnoreIfExists"
+            );
+        }
+        if replacement.is_some() {
+            return plan_err!("Iceberg expected snapshot ID cannot be used to replace a table");
+        }
+        if defer_commit {
+            return plan_err!("Iceberg expected snapshot ID cannot be used with a deferred commit");
+        }
+    }
     if let Some(overwrite_mode) = iceberg_options.overwrite_mode.as_deref()
         && replacement.is_none()
     {
@@ -1131,6 +1150,15 @@ pub(crate) async fn plan_iceberg_write(
             iceberg_options.branch.as_deref(),
         )?
     };
+    crate::wap::check_caller_expected_snapshot(
+        caller_expected_snapshot_id,
+        table.as_ref().and_then(|table| {
+            crate::wap::planned_expected_snapshot_id(
+                table.metadata(),
+                &resolved_write_target.commit_target,
+            )
+        }),
+    )?;
     validate_scoped_overwrite_table(&mode, table.is_some())?;
     let (removed_data_file_paths, overwrite_filter) = if let PhysicalSinkMode::OverwriteIf {
         condition: Some(condition),
@@ -1362,7 +1390,8 @@ pub(crate) async fn plan_iceberg_write(
     )
     .with_output(output)
     .with_commit_target(resolved_write_target.commit_target)
-    .with_table_replacement(replacement);
+    .with_table_replacement(replacement)
+    .with_caller_expected_snapshot_id(caller_expected_snapshot_id);
     if preserve_input_partitions {
         builder = builder.preserve_input_partitions();
     }

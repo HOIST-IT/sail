@@ -2221,6 +2221,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 target_branch,
                 stage_only,
                 create_branch_if_missing,
+                caller_expected_snapshot_id,
             }) => {
                 let input =
                     try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
@@ -2262,6 +2263,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                         .with_expected_snapshot_id(
                             validate_read_snapshot.then_some(expected_snapshot_id),
                         )
+                        .with_caller_expected_snapshot_id(caller_expected_snapshot_id)
                         .with_dynamic_partition_overwrite(dynamic_partition_overwrite)
                         .with_overwrite_filter(overwrite_filter)
                         .with_removed_data_file_paths(removed_data_file_paths)
@@ -3956,6 +3958,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 target_branch,
                 stage_only,
                 create_branch_if_missing,
+                caller_expected_snapshot_id: iceberg_commit_exec.caller_expected_snapshot_id(),
                 output: Some(match iceberg_commit_exec.output() {
                     sail_iceberg::physical_plan::commit::commit_exec::CommitOutput::Command(output) =>
                         r#gen::iceberg_commit_exec_node::Output::CommandOutput(Self::encode_command_output(*output)),
@@ -8915,6 +8918,45 @@ mod tests {
             .ok_or_else(|| plan_datafusion_err!("decoded commit is missing overwrite_filter"))?;
         assert_eq!(filter.probe_schema, probe_schema);
         assert_eq!(filter.predicate.to_string(), predicate.to_string());
+        Ok(())
+    }
+
+    #[test]
+    fn test_round_trip_iceberg_commit_keeps_the_caller_expected_snapshot() -> Result<()> {
+        use datafusion::physical_plan::empty::EmptyExec;
+
+        for caller_expected_snapshot_id in [None, Some(42)] {
+            let input: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(Arc::new(Schema::empty())));
+            let plan: Arc<dyn ExecutionPlan> = Arc::new(
+                IcebergCommitExec::new(
+                    input,
+                    Url::parse("file:///tmp/iceberg-commit-codec-fence/")
+                        .map_err(|error| plan_datafusion_err!("{error}"))?,
+                    None,
+                    SnapshotUpdateKind::FastAppend,
+                )
+                .with_caller_expected_snapshot_id(caller_expected_snapshot_id),
+            );
+            let codec = RemoteExecutionCodec;
+            let bytes = try_encode_physical_plan(&codec, plan)?;
+            let decoded = try_decode_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+            let child = Arc::clone(decoded.children()[0]);
+            let rebuilt = Arc::clone(&decoded).replace_children(
+                vec![child],
+                datafusion::physical_plan::ReplaceChildrenOptions::new(
+                    datafusion::physical_plan::ChildrenPropertiesMode::Keep,
+                ),
+            )?;
+            for plan in [decoded, rebuilt] {
+                let commit = plan.downcast_ref::<IcebergCommitExec>().ok_or_else(|| {
+                    plan_datafusion_err!("decoded plan is not an IcebergCommitExec")
+                })?;
+                assert_eq!(
+                    commit.caller_expected_snapshot_id(),
+                    caller_expected_snapshot_id
+                );
+            }
+        }
         Ok(())
     }
 

@@ -50,6 +50,9 @@ use crate::resolver::PlanResolver;
 use crate::resolver::state::PlanResolverState;
 use crate::shared_cte::exists_in_plan_or_cte_definitions;
 
+/// The Iceberg write option that makes a commit require the snapshot its caller expects.
+const ICEBERG_EXPECTED_SNAPSHOT_ID_OPTION: &str = "expected-snapshot-id";
+
 /// The write modes for all targets.
 ///
 /// The modes are classified based on the action to take when the target exists or
@@ -401,6 +404,18 @@ impl PlanResolver<'_> {
                 table,
                 mut column_match,
             } => {
+                // A target that exists ends such a write here, before it could check the
+                // snapshot its caller expects.
+                if matches!(mode, WriteMode::ErrorIfExists | WriteMode::IgnoreIfExists)
+                    && Self::has_direct_option(
+                        &sink_info.options,
+                        ICEBERG_EXPECTED_SNAPSHOT_ID_OPTION,
+                    )
+                {
+                    return Err(PlanError::invalid(
+                        "Iceberg expected snapshot ID cannot be used with ErrorIfExists or IgnoreIfExists",
+                    ));
+                }
                 let mut partition_predicate = None;
                 let allow_lake_relation = matches!(
                     mode,
@@ -2280,6 +2295,16 @@ impl PlanResolver<'_> {
                 num_buckets,
             }
         }))
+    }
+
+    /// Whether the write itself, not a stored table property, sets the option `key`.
+    fn has_direct_option(options: &[OptionLayer], key: &str) -> bool {
+        options.iter().any(|layer| match layer {
+            OptionLayer::OptionList { items } => {
+                items.iter().any(|(k, _)| k.eq_ignore_ascii_case(key))
+            }
+            _ => false,
+        })
     }
 
     fn has_truthy_option(options: &[OptionLayer], keys: &[&str]) -> bool {

@@ -1,0 +1,302 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# ruff: noqa: S608
+"""The snapshot a write's caller expects, from a write option or the session."""
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from time import monotonic, sleep
+
+import pytest
+from pyspark.errors import AnalysisException
+from pyspark.sql import functions as F  # noqa: N812
+
+from pysail.testing._dev.spark.steps.iceberg import _current_snapshot, _find_latest_metadata
+from pysail.testing.spark.utils.sql import escape_sql_string_literal
+
+_SCHEMA = "id BIGINT, category STRING, value BIGINT"
+_SESSION_EXPECTED_SNAPSHOT = "spark.sail.iceberg.expected-snapshot-id"
+_SESSION_RUN_ID = "spark.sql.iceberg.snapshot-property.run-id"
+_ROW_LEVEL_MODES = {
+    "copy-on-write": "'format-version' = '2'",
+    "merge-on-read": (
+        "'format-version' = '2', 'write.delete.mode' = 'merge-on-read', "
+        "'write.update.mode' = 'merge-on-read', 'write.merge.mode' = 'merge-on-read'"
+    ),
+    "merge-on-read-v3": (
+        "'format-version' = '3', 'write.delete.mode' = 'merge-on-read', "
+        "'write.update.mode' = 'merge-on-read', 'write.merge.mode' = 'merge-on-read'"
+    ),
+}
+_ROW_LEVEL_COMMANDS = {
+    "merge": """
+        MERGE INTO {table} t USING (SELECT 2L AS id, 'b' AS category, 21L AS value) s
+        ON t.id = s.id
+        WHEN MATCHED THEN UPDATE SET value = s.value
+        WHEN NOT MATCHED THEN INSERT *
+        """,
+    "update": "UPDATE {table} SET value = 31 WHERE id = 3",
+    "delete": "DELETE FROM {table} WHERE id = 2",
+    # Removes whole data files only, so it commits without a writer.
+    "metadata-delete": "DELETE FROM {table} WHERE category = 'a'",
+}
+_ROW_LEVEL_CASES = [(mode, command) for mode in _ROW_LEVEL_MODES for command in _ROW_LEVEL_COMMANDS]
+
+
+@contextmanager
+def _session_settings(spark, settings):
+    for key, value in settings.items():
+        spark.conf.set(key, value)
+    try:
+        yield
+    finally:
+        for key in settings:
+            spark.conf.unset(key)
+
+
+def _create_table(spark, table, location, mode="copy-on-write"):
+    spark.sql(f"DROP TABLE IF EXISTS {table}")
+    spark.sql(
+        f"""
+        CREATE TABLE {table} (id BIGINT, category STRING, value BIGINT)
+        USING iceberg
+        PARTITIONED BY (category)
+        LOCATION '{escape_sql_string_literal(str(location))}'
+        TBLPROPERTIES ({_ROW_LEVEL_MODES[mode]})
+        """
+    )
+    spark.sql(
+        f"""
+        INSERT INTO {table} SELECT /*+ COALESCE(1) */ * FROM VALUES
+        (1L, 'a', 10L), (2L, 'b', 20L), (3L, 'b', 30L)
+        """
+    )
+
+
+def _snapshot_id(location):
+    return _current_snapshot(_find_latest_metadata(location))["snapshot-id"]
+
+
+def _metadata_files(location):
+    return sorted((location / "metadata").glob("*.metadata.json"))
+
+
+def _rows(spark, table):
+    return [tuple(row) for row in spark.table(table).orderBy("id").collect()]
+
+
+def test_writes_commit_on_the_expected_snapshot(spark, tmp_path):
+    table = "expected_snapshot_writes"
+    location = tmp_path / table
+    _create_table(spark, table, location)
+    try:
+        planned = _snapshot_id(location)
+        (
+            spark.createDataFrame([(4, "c", 40)], _SCHEMA)
+            .writeTo(table)
+            .option("expected-snapshot-id", str(planned))
+            .option("snapshot-property.run-id", "append")
+            .append()
+        )
+        appended = _current_snapshot(_find_latest_metadata(location))
+        assert appended["parent-snapshot-id"] == planned
+        assert appended["summary"]["run-id"] == "append"
+
+        (
+            spark.createDataFrame([(5, "a", 50)], _SCHEMA)
+            .writeTo(table)
+            .option("expected-snapshot-id", str(appended["snapshot-id"]))
+            .overwrite(F.col("category") == "a")
+        )
+        assert _current_snapshot(_find_latest_metadata(location))["parent-snapshot-id"] == appended["snapshot-id"]
+        assert _rows(spark, table) == [(2, "b", 20), (3, "b", 30), (4, "c", 40), (5, "a", 50)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize("operation", ["append", "predicate", "dynamic", "overwrite"])
+def test_a_write_planned_on_another_snapshot_is_refused_and_changes_nothing(spark, tmp_path, operation):
+    table = "expected_snapshot_stale_write"
+    location = tmp_path / table
+    _create_table(spark, table, location)
+    try:
+        stale = _snapshot_id(location)
+        spark.sql(f"INSERT INTO {table} VALUES (4L, 'c', 40L)")
+        current = _snapshot_id(location)
+        rows = _rows(spark, table)
+        metadata = _metadata_files(location)
+
+        writer = (
+            spark.createDataFrame([(5, "a", 50)], _SCHEMA).writeTo(table).option("expected-snapshot-id", str(stale))
+        )
+        stale_fence = rf"Iceberg expected snapshot {stale} does not match current snapshot {current}"
+        with pytest.raises(AnalysisException, match=stale_fence):
+            if operation == "append":
+                writer.append()
+            elif operation == "predicate":
+                writer.overwrite(F.col("category") == "a")
+            elif operation == "dynamic":
+                writer.overwritePartitions()
+            else:
+                writer.overwrite(F.lit(True))
+
+        assert _metadata_files(location) == metadata
+        assert _rows(spark, table) == rows
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_a_commit_landing_after_the_write_planned_fails_the_write_at_commit(spark, tmp_path):
+    table = "expected_snapshot_race"
+    location = tmp_path / table
+    started = tmp_path / "started"
+    released = tmp_path / "released"
+    _create_table(spark, table, location)
+
+    @F.udf("long", useArrow=False)
+    def wait_for_release(value):
+        started.touch()
+        deadline = monotonic() + 30
+        while not released.exists():
+            if monotonic() > deadline:
+                msg = "timed out waiting for the competing commit"
+                raise TimeoutError(msg)
+            sleep(0.01)
+        return value
+
+    try:
+        planned = _snapshot_id(location)
+        # The UDF reads a column, so the write plans first and holds while it runs.
+        rows = spark.createDataFrame([(4, "c", 40)], _SCHEMA).select(
+            wait_for_release("id").alias("id"), "category", "value"
+        )
+
+        def fenced_append():
+            rows.writeTo(table).option("expected-snapshot-id", str(planned)).append()
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(fenced_append)
+            try:
+                deadline = monotonic() + 30
+                while not started.exists():
+                    if future.done():
+                        future.result()
+                        pytest.fail("the write completed without running its UDF")
+                    assert monotonic() < deadline, "timed out waiting for the write to start"
+                    sleep(0.01)
+                spark.sql(f"INSERT INTO {table} VALUES (5L, 'c', 50L)")
+                current = _snapshot_id(location)
+            finally:
+                released.touch()
+            stale_fence = (
+                rf"Iceberg commit failed: reference 'main' "
+                rf"expected snapshot Some\({planned}\) but found Some\({current}\)"
+            )
+            with pytest.raises(AnalysisException, match=stale_fence):
+                future.result(timeout=30)
+
+        assert _snapshot_id(location) == current
+        assert _rows(spark, table) == [(1, "a", 10), (2, "b", 20), (3, "b", 30), (5, "c", 50)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "not-a-snapshot", ""])
+def test_an_expected_snapshot_id_that_is_not_a_positive_integer_is_refused(spark, tmp_path, value):
+    table = "expected_snapshot_invalid"
+    location = tmp_path / table
+    _create_table(spark, table, location)
+    try:
+        metadata = _metadata_files(location)
+        with pytest.raises(Exception, match="expected-snapshot-id"):
+            writer = spark.createDataFrame([(4, "c", 40)], _SCHEMA).writeTo(table)
+            writer.option("expected-snapshot-id", value).append()
+        assert _metadata_files(location) == metadata
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize("entry", ["path", "table"])
+@pytest.mark.parametrize("mode", ["ignore", "error"])
+def test_an_expected_snapshot_is_refused_for_a_write_that_skips_its_commit(spark, tmp_path, entry, mode):
+    table = "expected_snapshot_skipped_commit"
+    location = tmp_path / table
+    _create_table(spark, table, location)
+    try:
+        planned = _snapshot_id(location)
+        metadata = _metadata_files(location)
+        writer = (
+            spark.createDataFrame([(4, "c", 40)], _SCHEMA)
+            .write.format("iceberg")
+            .mode(mode)
+            .option("expected-snapshot-id", str(planned))
+        )
+        with pytest.raises(Exception, match="ErrorIfExists or IgnoreIfExists"):
+            if entry == "path":
+                writer.save(str(location))
+            else:
+                writer.saveAsTable(table)
+        assert _metadata_files(location) == metadata
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize(("mode", "command"), _ROW_LEVEL_CASES)
+def test_a_row_level_command_commits_on_the_session_expected_snapshot(spark, tmp_path, mode, command):
+    table = "expected_snapshot_row_level"
+    location = tmp_path / table
+    _create_table(spark, table, location, mode)
+    try:
+        planned = _snapshot_id(location)
+        with _session_settings(spark, {_SESSION_EXPECTED_SNAPSHOT: str(planned), _SESSION_RUN_ID: "fenced"}):
+            spark.sql(_ROW_LEVEL_COMMANDS[command].format(table=table))
+        committed = _current_snapshot(_find_latest_metadata(location))
+        assert committed["parent-snapshot-id"] == planned
+        assert committed["summary"]["run-id"] == "fenced"
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize(("mode", "command"), _ROW_LEVEL_CASES)
+def test_a_row_level_command_planned_on_another_snapshot_is_refused(spark, tmp_path, mode, command):
+    table = "expected_snapshot_row_level_stale"
+    location = tmp_path / table
+    _create_table(spark, table, location, mode)
+    try:
+        stale = _snapshot_id(location)
+        spark.sql(f"INSERT INTO {table} VALUES (4L, 'c', 40L)")
+        current = _snapshot_id(location)
+        rows = _rows(spark, table)
+        metadata = _metadata_files(location)
+
+        stale_fence = rf"Iceberg expected snapshot {stale} does not match current snapshot {current}"
+        with (
+            _session_settings(spark, {_SESSION_EXPECTED_SNAPSHOT: str(stale)}),
+            pytest.raises(AnalysisException, match=stale_fence),
+        ):
+            spark.sql(_ROW_LEVEL_COMMANDS[command].format(table=table))
+
+        assert _metadata_files(location) == metadata
+        assert _rows(spark, table) == rows
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_the_write_option_takes_precedence_over_the_session_expected_snapshot(spark, tmp_path):
+    table = "expected_snapshot_precedence"
+    location = tmp_path / table
+    _create_table(spark, table, location)
+    try:
+        stale = _snapshot_id(location)
+        spark.sql(f"INSERT INTO {table} VALUES (4L, 'c', 40L)")
+        current = _snapshot_id(location)
+        with _session_settings(spark, {_SESSION_EXPECTED_SNAPSHOT: str(stale)}):
+            (
+                spark.createDataFrame([(5, "c", 50)], _SCHEMA)
+                .writeTo(table)
+                .option("expected-snapshot-id", str(current))
+                .append()
+            )
+        assert _current_snapshot(_find_latest_metadata(location))["parent-snapshot-id"] == current
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")

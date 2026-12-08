@@ -16,6 +16,48 @@ use crate::spec::snapshots::summary::validate_snapshot_properties;
 const SNAPSHOT_PROPERTY_PREFIX: &str = "snapshot-property.";
 /// Iceberg's Spark runtime reads this prefix as `SparkSQLProperties.SNAPSHOT_PROPERTY_PREFIX`.
 const SESSION_SNAPSHOT_PROPERTY_PREFIX: &str = "spark.sql.iceberg.snapshot-property.";
+/// The session setting behind the `expected-snapshot-id` write option. A row-level command
+/// takes no write options, so this is how it gets one.
+pub(crate) const SESSION_EXPECTED_SNAPSHOT_ID: &str = "spark.sail.iceberg.expected-snapshot-id";
+
+/// Parses a snapshot ID that a write must find current: a positive decimal integer.
+pub(crate) fn parse_expected_snapshot_id(key: &str, value: &str) -> DataSourceResult<Option<i64>> {
+    value
+        .bytes()
+        .all(|byte| byte.is_ascii_digit())
+        .then(|| value.parse::<i64>().ok())
+        .flatten()
+        .filter(|snapshot_id| *snapshot_id > 0)
+        .map(Some)
+        .ok_or_else(|| DataSourceError::InvalidOption {
+            key: key.to_string(),
+            value: value.to_string(),
+            cause: Some("an expected snapshot ID must be a positive integer".to_string()),
+        })
+}
+
+/// Like [`parse_expected_snapshot_id`], but an empty value means no expectation.
+pub(crate) fn parse_optional_expected_snapshot_id(
+    key: &str,
+    value: &str,
+) -> DataSourceResult<Option<i64>> {
+    if value.is_empty() {
+        Ok(None)
+    } else {
+        parse_expected_snapshot_id(key, value)
+    }
+}
+
+/// The expected snapshot ID set for the session, where an empty value counts as unset.
+fn session_expected_snapshot_id(config: &SessionConfig) -> DataSourceResult<Option<i64>> {
+    let Some(service) = config.get_extension::<SessionConfigService>() else {
+        return Ok(None);
+    };
+    match service.get_option(SESSION_EXPECTED_SNAPSHOT_ID)? {
+        Some(value) => parse_optional_expected_snapshot_id(SESSION_EXPECTED_SNAPSHOT_ID, &value),
+        None => Ok(None),
+    }
+}
 
 fn is_snapshot_property_option(key: &str) -> bool {
     key.get(..SNAPSHOT_PROPERTY_PREFIX.len())
@@ -139,6 +181,8 @@ impl ResolveOptions for r#gen::IcebergWriteOptions {
         let mut snapshot_properties = session_snapshot_properties(ctx.config())?;
         snapshot_properties.extend(snapshot_properties_from_options(&options)?);
         partial.snapshot_properties = Some(snapshot_properties);
+        // Like the snapshot properties, the session expectation is the lowest layer.
+        partial.caller_expected_snapshot_id = Some(session_expected_snapshot_id(ctx.config())?);
         let mut selected_branch: Option<String> = None;
         for layer in options {
             if let OptionLayer::OptionList { items } = &layer {
@@ -201,7 +245,10 @@ mod tests {
 
     impl SessionConfigProvider for Provider {
         fn get_options(&self, keys: &[&str]) -> datafusion_common::Result<Vec<Option<String>>> {
-            Ok(vec![None; keys.len()])
+            Ok(keys
+                .iter()
+                .map(|key| self.options.get(*key).cloned())
+                .collect())
         }
 
         fn get_options_with_prefix(
@@ -230,6 +277,68 @@ mod tests {
         SessionStateBuilder::new()
             .with_config(SessionConfig::new().with_extension(Arc::new(service)))
             .build()
+    }
+
+    fn settings_state(settings: &[(&str, &str)]) -> SessionState {
+        let options = settings
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect();
+        let service = SessionConfigService::new(Arc::new(Provider {
+            options,
+            fail: false,
+        }));
+        SessionStateBuilder::new()
+            .with_config(SessionConfig::new().with_extension(Arc::new(service)))
+            .build()
+    }
+
+    fn resolve_expected_snapshot_id(
+        settings: &[(&str, &str)],
+        option: Option<&str>,
+    ) -> DataSourceResult<Option<i64>> {
+        let items = option
+            .map(|value| vec![("Expected-Snapshot-Id".to_string(), value.to_string())])
+            .unwrap_or_default();
+        r#gen::IcebergWriteOptions::resolve(
+            &settings_state(settings),
+            vec![OptionLayer::OptionList { items }],
+        )
+        .map(|options| options.caller_expected_snapshot_id)
+    }
+
+    #[test]
+    fn expected_snapshot_id_write_option_overrides_the_session() -> DataSourceResult<()> {
+        let session = [(SESSION_EXPECTED_SNAPSHOT_ID, "7")];
+        assert_eq!(resolve_expected_snapshot_id(&[], None)?, None);
+        assert_eq!(resolve_expected_snapshot_id(&[], Some("9"))?, Some(9));
+        assert_eq!(resolve_expected_snapshot_id(&session, None)?, Some(7));
+        assert_eq!(resolve_expected_snapshot_id(&session, Some("9"))?, Some(9));
+        // An empty session value counts as unset, like an unset key.
+        let empty = [(SESSION_EXPECTED_SNAPSHOT_ID, "")];
+        assert_eq!(resolve_expected_snapshot_id(&empty, None)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn expected_snapshot_id_must_be_a_positive_integer() {
+        for value in ["", "0", "-1", "+1", " 1", "1.0", "x", "9223372036854775808"] {
+            let result = resolve_expected_snapshot_id(&[], Some(value));
+            assert!(
+                matches!(&result, Err(DataSourceError::InvalidOption { key, .. })
+                    if key == "Expected-Snapshot-Id"),
+                "{value:?}: {result:?}"
+            );
+        }
+        for value in ["0", "-1", " 1", "x"] {
+            let result =
+                resolve_expected_snapshot_id(&[(SESSION_EXPECTED_SNAPSHOT_ID, value)], None);
+            assert!(
+                matches!(&result, Err(DataSourceError::InvalidOption { key, .. })
+                    if key == SESSION_EXPECTED_SNAPSHOT_ID),
+                "{value:?}: {result:?}"
+            );
+        }
     }
 
     #[test]
