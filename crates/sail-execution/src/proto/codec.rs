@@ -9009,6 +9009,40 @@ mod tests {
     }
 
     #[test]
+    fn test_decode_iceberg_commit_rejects_a_missing_commit_id() -> Result<()> {
+        use datafusion::physical_plan::empty::EmptyExec;
+
+        let codec = RemoteExecutionCodec;
+        let converter = crate::proto::converter::RemotePhysicalProtoConverter::default();
+        let commit = IcebergCommitExec::new(
+            Arc::new(EmptyExec::new(Arc::new(Schema::empty()))),
+            Url::parse("file:///tmp/iceberg-commit-codec-missing-id/")
+                .map_err(|error| plan_datafusion_err!("{error}"))?,
+            None,
+            SnapshotUpdateKind::FastAppend,
+        );
+        let mut bytes = Vec::new();
+        codec.try_encode(Arc::new(commit), &mut bytes, &converter)?;
+        let mut node = try_decode_message::<ExtendedPhysicalPlanNode>(&bytes)?;
+        let Some(NodeKind::IcebergCommit(commit)) = node.node_kind.as_mut() else {
+            return plan_err!("Expected Iceberg commit codec node");
+        };
+        // A decoder that made up an ID would give each attempt of the task its own.
+        commit.commit_id = None;
+        let error = match codec.try_decode(
+            &node.encode_to_vec(),
+            &[],
+            &TaskContext::default(),
+            &converter,
+        ) {
+            Ok(_) => return plan_err!("a commit without a commit ID should be rejected"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("Missing commit ID"), "{error}");
+        Ok(())
+    }
+
+    #[test]
     fn test_commit_output_round_trip_and_reconstruction() -> Result<()> {
         use datafusion::physical_plan::empty::EmptyExec;
         use datafusion::physical_plan::{ChildrenPropertiesMode, ReplaceChildrenOptions};
