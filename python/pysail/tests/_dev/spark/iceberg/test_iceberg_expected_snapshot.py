@@ -424,3 +424,37 @@ def test_a_fenced_empty_append_still_commits_without_opting_in(spark, tmp_path):
         _assert_empty_append(location, planned, "no-op")
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize("command", ["merge", "delete"])
+def test_a_fenced_row_level_command_on_a_wap_branch_it_would_create_is_refused_at_planning(spark, tmp_path, command):
+    table = "expected_snapshot_new_wap_branch"
+    location = tmp_path / table
+    spark.sql(
+        f"""
+        CREATE TABLE {table} (id BIGINT, category STRING, value BIGINT)
+        USING iceberg
+        PARTITIONED BY (category)
+        LOCATION '{escape_sql_string_literal(str(location))}'
+        TBLPROPERTIES ('format-version' = '2', 'write.wap.enabled' = 'true')
+        """
+    )
+    try:
+        spark.sql(f"INSERT INTO {table} VALUES (1L, 'a', 10L), (2L, 'b', 20L), (3L, 'b', 30L)")
+        planned = _snapshot_id(location)
+        metadata = _metadata_files(location)
+        data_files = sorted(location.rglob("*.parquet"))
+        settings = {"spark.wap.branch": "audit", _SESSION_EXPECTED_SNAPSHOT: str(planned)}
+
+        with (
+            _session_settings(spark, settings),
+            pytest.raises(
+                AnalysisException, match=rf"expected snapshot {planned} does not match current snapshot none"
+            ),
+        ):
+            spark.sql(_ROW_LEVEL_COMMANDS[command].format(table=table))
+
+        assert _metadata_files(location) == metadata
+        assert sorted(location.rglob("*.parquet")) == data_files
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")

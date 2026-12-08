@@ -389,16 +389,20 @@ fn resolve_row_level_writer_options(
     let iceberg_options = IcebergWriteOptions::resolve(session, clean_options)?;
     let caller_expected_snapshot_id = iceberg_options.caller_expected_snapshot_id;
     let publish_empty_snapshot = iceberg_options.publish_empty_snapshot;
-    // The command reads the snapshot it was planned on, so that is the one the caller expects.
-    crate::wap::check_caller_expected_snapshot(
-        caller_expected_snapshot_id,
-        node.expected_snapshot_id().flatten(),
-    )?;
     let resolved_target = crate::wap::resolve_write_target(
         session,
         Some(table_meta),
         &table_properties,
         iceberg_options.branch.as_deref(),
+    )?;
+    // The command reads the snapshot it was planned on, so that is the one the caller expects
+    // its commit target to be at. A branch the commit would create has no snapshot yet, and
+    // the commit requires its absence.
+    crate::wap::check_caller_expected_snapshot(
+        caller_expected_snapshot_id,
+        node.expected_snapshot_id().flatten().filter(|_| {
+            crate::wap::target_branch_exists(table_meta, &resolved_target.commit_target)
+        }),
     )?;
     let mut writer_options = IcebergWriterExecOptions::from(iceberg_options);
     writer_options.apply_variant_shredding_option_presence(variant_presence);
