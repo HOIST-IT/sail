@@ -50,8 +50,9 @@ use crate::resolver::PlanResolver;
 use crate::resolver::state::PlanResolverState;
 use crate::shared_cte::exists_in_plan_or_cte_definitions;
 
-/// The Iceberg write option that makes a commit require the snapshot its caller expects.
-const ICEBERG_EXPECTED_SNAPSHOT_ID_OPTION: &str = "expected-snapshot-id";
+/// The Iceberg write options that control a commit, so a write that skips its commit cannot
+/// honor them.
+const ICEBERG_COMMIT_CONTROL_OPTIONS: &[&str] = &["expected-snapshot-id", "publish-empty-snapshot"];
 
 /// The write modes for all targets.
 ///
@@ -404,17 +405,16 @@ impl PlanResolver<'_> {
                 table,
                 mut column_match,
             } => {
-                // A target that exists ends such a write here, before it could check the
-                // snapshot its caller expects.
+                // A target that exists ends such a write here, before its commit could honor
+                // a commit control.
                 if matches!(mode, WriteMode::ErrorIfExists | WriteMode::IgnoreIfExists)
-                    && Self::has_direct_option(
-                        &sink_info.options,
-                        ICEBERG_EXPECTED_SNAPSHOT_ID_OPTION,
-                    )
+                    && let Some(option) = ICEBERG_COMMIT_CONTROL_OPTIONS
+                        .iter()
+                        .find(|option| Self::has_direct_option(&sink_info.options, option))
                 {
-                    return Err(PlanError::invalid(
-                        "Iceberg expected snapshot ID cannot be used with ErrorIfExists or IgnoreIfExists",
-                    ));
+                    return Err(PlanError::invalid(format!(
+                        "Iceberg write option `{option}` cannot be used with ErrorIfExists or IgnoreIfExists"
+                    )));
                 }
                 let mut partition_predicate = None;
                 let allow_lake_relation = matches!(

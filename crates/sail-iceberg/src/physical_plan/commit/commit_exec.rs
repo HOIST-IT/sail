@@ -145,6 +145,28 @@ fn initializes_catalog_metadata_pointer(
         && commit_mode.uses_metadata_location_update()
 }
 
+/// Whether a commit that changes no data, and so would publish nothing or an empty snapshot
+/// of its own kind, must instead fail or publish an empty append because of its controls.
+///
+/// A row-level command publishes an empty snapshot of its own kind when it changes no data, and
+/// some writes skip their commit. A caller that expects a snapshot records progress in the
+/// commit, so it must know that nothing was published unless it asked for an empty snapshot.
+fn empty_commit_is_controlled(
+    snapshot_update_kind: SnapshotUpdateKind,
+    skips_empty_commit: bool,
+    caller_expected_snapshot_id: Option<i64>,
+    publish_empty_snapshot: bool,
+) -> bool {
+    (caller_expected_snapshot_id.is_some() || publish_empty_snapshot)
+        && (skips_empty_commit
+            || matches!(
+                snapshot_update_kind,
+                SnapshotUpdateKind::Truncate
+                    | SnapshotUpdateKind::RowDelta
+                    | SnapshotUpdateKind::RowLevelRewrite
+            ))
+}
+
 fn empty_rewrite_is_noop(
     snapshot_update_kind: SnapshotUpdateKind,
     dynamic_partition_overwrite: bool,
@@ -165,6 +187,9 @@ pub struct IcebergCommitExec {
     /// `expected_snapshot_id`, which Sail plans for its own validation, it is always a
     /// requirement of the commit.
     caller_expected_snapshot_id: Option<i64>,
+    /// Whether a commit with an expected snapshot that changes no data publishes an empty
+    /// `append` snapshot rather than failing.
+    publish_empty_snapshot: bool,
     table_replacement: Option<crate::operations::replacement::IcebergTableReplacement>,
     removed_data_file_paths: Vec<String>,
     dynamic_partition_overwrite: bool,
@@ -199,6 +224,7 @@ impl IcebergCommitExec {
             commit_target: SnapshotCommitTarget::default(),
             expected_snapshot_id: None,
             caller_expected_snapshot_id: None,
+            publish_empty_snapshot: false,
             table_replacement: None,
             removed_data_file_paths: Vec::new(),
             dynamic_partition_overwrite: false,
@@ -253,6 +279,11 @@ impl IcebergCommitExec {
 
     pub fn with_caller_expected_snapshot_id(mut self, snapshot_id: Option<i64>) -> Self {
         self.caller_expected_snapshot_id = snapshot_id;
+        self
+    }
+
+    pub fn with_publish_empty_snapshot(mut self, enabled: bool) -> Self {
+        self.publish_empty_snapshot = enabled;
         self
     }
 
@@ -326,6 +357,10 @@ impl IcebergCommitExec {
 
     pub fn caller_expected_snapshot_id(&self) -> Option<i64> {
         self.caller_expected_snapshot_id
+    }
+
+    pub fn publish_empty_snapshot(&self) -> bool {
+        self.publish_empty_snapshot
     }
 
     fn apply_schema_update(table_meta: &mut TableMetadata, new_schema: IcebergSchema) {
@@ -746,6 +781,7 @@ impl ExecutionPlan for IcebergCommitExec {
         .with_commit_target(self.commit_target.clone())
         .with_expected_snapshot_id(self.expected_snapshot_id)
         .with_caller_expected_snapshot_id(self.caller_expected_snapshot_id)
+        .with_publish_empty_snapshot(self.publish_empty_snapshot)
         .with_table_replacement(self.table_replacement.clone())
         .with_removed_data_file_paths(self.removed_data_file_paths.clone())
         .with_dynamic_partition_overwrite(self.dynamic_partition_overwrite)
@@ -789,8 +825,11 @@ impl ExecutionPlan for IcebergCommitExec {
         if caller_expected_snapshot_id.is_some_and(|snapshot_id| snapshot_id <= 0) {
             return plan_err!("Iceberg expected snapshot ID must be a positive integer");
         }
-        if caller_expected_snapshot_id.is_some() && self.table_replacement.is_some() {
-            return plan_err!("Iceberg expected snapshot ID cannot be used to replace a table");
+        let publish_empty_snapshot = self.publish_empty_snapshot;
+        if (caller_expected_snapshot_id.is_some() || publish_empty_snapshot)
+            && self.table_replacement.is_some()
+        {
+            return plan_err!("Iceberg commit controls cannot be used to replace a table");
         }
         let input_stream = self.input.execute(0, Arc::clone(&context))?;
 
@@ -833,6 +872,12 @@ impl ExecutionPlan for IcebergCommitExec {
             // No-op path (e.g. IgnoreIfExists on existing table): no rows, no meta.
             if commit_meta.is_none() && added_data_files.is_empty() && added_delete_files.is_empty()
             {
+                // Planning refuses commit controls for such writes, so this is a defect.
+                if caller_expected_snapshot_id.is_some() || publish_empty_snapshot {
+                    return internal_err!(
+                        "Iceberg writer produced no commit metadata for a commit with controls"
+                    );
+                }
                 return commit_output_batch(schema, &output, 0, 0, 0);
             }
 
@@ -1143,12 +1188,30 @@ impl ExecutionPlan for IcebergCommitExec {
                     )
                     .await?;
                 }
-                if (skip_empty_commit
-                    || empty_rewrite_is_noop(snapshot_update_kind, dynamic_partition_overwrite))
-                    && commit_info.data_files.is_empty()
+                let skips_empty_commit = skip_empty_commit
+                    || empty_rewrite_is_noop(snapshot_update_kind, dynamic_partition_overwrite);
+                let changes_no_data = commit_info.data_files.is_empty()
                     && commit_info.delete_files.is_empty()
-                    && removed_data_file_paths.is_empty()
+                    && removed_data_file_paths.is_empty();
+                if changes_no_data
+                    && empty_commit_is_controlled(
+                        snapshot_update_kind,
+                        skips_empty_commit,
+                        caller_expected_snapshot_id,
+                        publish_empty_snapshot,
+                    )
                 {
+                    if !publish_empty_snapshot {
+                        return plan_err!(
+                            "Iceberg commit with an expected snapshot ID changes no data; set \
+                             publish-empty-snapshot to publish an empty snapshot instead"
+                        );
+                    }
+                    // An empty append replaces no partition, so no reader takes it for a
+                    // removal.
+                    commit_info.snapshot_update_kind = SnapshotUpdateKind::FastAppend;
+                    commit_info.dynamic_partition_overwrite = false;
+                } else if changes_no_data && skips_empty_commit {
                     return commit_output_batch(schema, &output, commit_info.row_count, 0, 0);
                 }
                 let original_format_version = table_meta.format_version;
@@ -1276,7 +1339,7 @@ impl ExecutionPlan for IcebergCommitExec {
                     })
                     .with_partition_specs(table_meta.partition_specs.clone())
                     .with_row_lineage_start_row_id(row_lineage_start_row_id)
-                    .mark_dynamic_partition_overwrite(dynamic_partition_overwrite)
+                    .mark_dynamic_partition_overwrite(commit_info.dynamic_partition_overwrite)
                     .with_commit_target(commit_target.clone(), Some(&table_meta))
                     .prepare(commit_info.snapshot_update_kind)
                     .await
@@ -2935,7 +2998,11 @@ mod tests {
         }
 
         /// Writer output that adds the data file at `path`, or no file at all.
-        fn writer_output(&self, path: Option<&str>) -> Arc<dyn ExecutionPlan> {
+        fn writer_output(
+            &self,
+            path: Option<&str>,
+            snapshot_properties: &[(&str, &str)],
+        ) -> Arc<dyn ExecutionPlan> {
             let schema = iceberg_action_schema().expect("action schema");
             let files = path
                 .map(|path| {
@@ -2953,6 +3020,10 @@ mod tests {
                         table_uri: self.url.to_string(),
                         row_count,
                         table_properties: Self::properties(),
+                        snapshot_properties: snapshot_properties
+                            .iter()
+                            .map(|(key, value)| (key.to_string(), value.to_string()))
+                            .collect(),
                         ..Default::default()
                     })
                     .expect("commit metadata"),
@@ -2963,7 +3034,21 @@ mod tests {
         }
 
         fn commit(&self, path: Option<&str>, kind: SnapshotUpdateKind) -> IcebergCommitExec {
-            IcebergCommitExec::new(self.writer_output(path), self.url.clone(), None, kind)
+            self.annotated_commit(path, kind, &[])
+        }
+
+        fn annotated_commit(
+            &self,
+            path: Option<&str>,
+            kind: SnapshotUpdateKind,
+            snapshot_properties: &[(&str, &str)],
+        ) -> IcebergCommitExec {
+            IcebergCommitExec::new(
+                self.writer_output(path, snapshot_properties),
+                self.url.clone(),
+                None,
+                kind,
+            )
         }
 
         async fn run(&self, commit: IcebergCommitExec) -> Result<Vec<RecordBatch>> {
@@ -3069,6 +3154,114 @@ mod tests {
                 .await
                 .expect("the overwrite commits on the expected snapshot");
             assert_ne!(table.current_snapshot_id().await, current);
+        });
+    }
+
+    /// Assert that the current snapshot is an empty append on `parent` carrying `run-id=empty`.
+    async fn assert_empty_append(table: &MemoryTable, parent: i64) {
+        let committed = table.metadata().await;
+        let snapshot = committed.current_snapshot().expect("current snapshot");
+        assert_eq!(snapshot.parent_snapshot_id(), Some(parent));
+        let summary = snapshot.summary();
+        assert_eq!(summary.operation, Operation::Append);
+        let properties = &summary.additional_properties;
+        assert_eq!(properties.get("run-id").map(String::as_str), Some("empty"));
+        assert!(
+            !properties.contains_key("added-data-files"),
+            "{properties:?}"
+        );
+        assert!(
+            !properties.contains_key("deleted-data-files"),
+            "{properties:?}"
+        );
+        assert!(
+            !properties.contains_key("replace-partitions"),
+            "{properties:?}"
+        );
+    }
+
+    #[test]
+    fn a_fenced_row_level_commit_that_changes_no_data_fails_unless_it_publishes_an_empty_append() {
+        for kind in [
+            SnapshotUpdateKind::RowLevelRewrite,
+            SnapshotUpdateKind::RowDelta,
+            SnapshotUpdateKind::Truncate,
+        ] {
+            futures::executor::block_on(async {
+                let table = MemoryTable::create("empty-row-level-commit").await;
+                table
+                    .run(table.commit(Some("data/a.parquet"), SnapshotUpdateKind::FastAppend))
+                    .await
+                    .expect("first append");
+                let planned = table.metadata().await;
+                let planned_id = planned.current_snapshot_id.expect("current snapshot");
+                let commit = |publish_empty_snapshot| {
+                    table
+                        .annotated_commit(None, kind, &[("run-id", "empty")])
+                        .with_caller_expected_snapshot_id(Some(planned_id))
+                        .with_publish_empty_snapshot(publish_empty_snapshot)
+                };
+
+                let error = table
+                    .run(commit(false))
+                    .await
+                    .expect_err("a fenced commit that changes no data must fail");
+                assert!(
+                    error.to_string().contains("changes no data"),
+                    "{kind:?}: {error}"
+                );
+                assert_eq!(table.metadata().await.snapshots, planned.snapshots);
+
+                table
+                    .run(commit(true))
+                    .await
+                    .expect("the commit publishes an empty append");
+                assert_empty_append(&table, planned_id).await;
+            });
+        }
+    }
+
+    #[test]
+    fn a_fenced_empty_dynamic_overwrite_fails_unless_it_publishes_an_empty_append() {
+        futures::executor::block_on(async {
+            let table = MemoryTable::create("empty-dynamic-overwrite").await;
+            table
+                .run(table.commit(Some("data/a.parquet"), SnapshotUpdateKind::FastAppend))
+                .await
+                .expect("first append");
+            let planned = table.metadata().await;
+            let planned_id = planned.current_snapshot_id.expect("current snapshot");
+            let overwrite = |caller_expected_snapshot_id, publish_empty_snapshot| {
+                table
+                    .annotated_commit(
+                        None,
+                        SnapshotUpdateKind::CopyOnWrite,
+                        &[("run-id", "empty")],
+                    )
+                    .with_dynamic_partition_overwrite(true)
+                    .with_expected_snapshot_id(Some(Some(planned_id)))
+                    .with_caller_expected_snapshot_id(caller_expected_snapshot_id)
+                    .with_publish_empty_snapshot(publish_empty_snapshot)
+            };
+
+            // Without controls, an empty dynamic overwrite still publishes nothing.
+            table
+                .run(overwrite(None, false))
+                .await
+                .expect("an empty dynamic overwrite is a no-op");
+            assert_eq!(table.metadata().await.snapshots, planned.snapshots);
+            let error = table
+                .run(overwrite(Some(planned_id), false))
+                .await
+                .expect_err("a fenced commit that changes no data must fail");
+            assert!(error.to_string().contains("changes no data"), "{error}");
+            assert_eq!(table.metadata().await.snapshots, planned.snapshots);
+
+            table
+                .run(overwrite(Some(planned_id), true))
+                .await
+                .expect("the overwrite publishes an empty append");
+            assert_empty_append(&table, planned_id).await;
         });
     }
 }

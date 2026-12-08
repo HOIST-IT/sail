@@ -2222,6 +2222,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 stage_only,
                 create_branch_if_missing,
                 caller_expected_snapshot_id,
+                publish_empty_snapshot,
             }) => {
                 let input =
                     try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
@@ -2264,6 +2265,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                             validate_read_snapshot.then_some(expected_snapshot_id),
                         )
                         .with_caller_expected_snapshot_id(caller_expected_snapshot_id)
+                        .with_publish_empty_snapshot(publish_empty_snapshot)
                         .with_dynamic_partition_overwrite(dynamic_partition_overwrite)
                         .with_overwrite_filter(overwrite_filter)
                         .with_removed_data_file_paths(removed_data_file_paths)
@@ -3959,6 +3961,7 @@ impl PhysicalExtensionCodec for RemoteExecutionCodec {
                 stage_only,
                 create_branch_if_missing,
                 caller_expected_snapshot_id: iceberg_commit_exec.caller_expected_snapshot_id(),
+                publish_empty_snapshot: iceberg_commit_exec.publish_empty_snapshot(),
                 output: Some(match iceberg_commit_exec.output() {
                     sail_iceberg::physical_plan::commit::commit_exec::CommitOutput::Command(output) =>
                         r#gen::iceberg_commit_exec_node::Output::CommandOutput(Self::encode_command_output(*output)),
@@ -8922,10 +8925,12 @@ mod tests {
     }
 
     #[test]
-    fn test_round_trip_iceberg_commit_keeps_the_caller_expected_snapshot() -> Result<()> {
+    fn test_round_trip_iceberg_commit_keeps_the_commit_controls() -> Result<()> {
         use datafusion::physical_plan::empty::EmptyExec;
 
-        for caller_expected_snapshot_id in [None, Some(42)] {
+        for (caller_expected_snapshot_id, publish_empty_snapshot) in
+            [(None, false), (Some(42), false), (Some(42), true)]
+        {
             let input: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(Arc::new(Schema::empty())));
             let plan: Arc<dyn ExecutionPlan> = Arc::new(
                 IcebergCommitExec::new(
@@ -8935,7 +8940,8 @@ mod tests {
                     None,
                     SnapshotUpdateKind::FastAppend,
                 )
-                .with_caller_expected_snapshot_id(caller_expected_snapshot_id),
+                .with_caller_expected_snapshot_id(caller_expected_snapshot_id)
+                .with_publish_empty_snapshot(publish_empty_snapshot),
             );
             let codec = RemoteExecutionCodec;
             let bytes = try_encode_physical_plan(&codec, plan)?;
@@ -8955,6 +8961,7 @@ mod tests {
                     commit.caller_expected_snapshot_id(),
                     caller_expected_snapshot_id
                 );
+                assert_eq!(commit.publish_empty_snapshot(), publish_empty_snapshot);
             }
         }
         Ok(())

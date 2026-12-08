@@ -300,3 +300,118 @@ def test_the_write_option_takes_precedence_over_the_session_expected_snapshot(sp
         assert _current_snapshot(_find_latest_metadata(location))["parent-snapshot-id"] == current
     finally:
         spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+_SESSION_PUBLISH_EMPTY = "spark.sail.iceberg.publish-empty-snapshot"
+_NO_OP_COMMANDS = {
+    "merge": """
+        MERGE INTO {table} t USING (SELECT 99L AS id, 'z' AS category, 0L AS value) s
+        ON t.id = s.id
+        WHEN MATCHED THEN UPDATE SET value = s.value
+        """,
+    "update": "UPDATE {table} SET value = 0 WHERE id = 99",
+    "delete": "DELETE FROM {table} WHERE id = 99",
+    "metadata-delete": "DELETE FROM {table} WHERE category = 'z'",
+}
+_NO_OP_CASES = [(mode, command) for mode in _ROW_LEVEL_MODES for command in _NO_OP_COMMANDS]
+
+
+def _assert_empty_append(location, parent, run_id):
+    committed = _current_snapshot(_find_latest_metadata(location))
+    assert committed["parent-snapshot-id"] == parent
+    summary = committed["summary"]
+    assert summary["operation"] == "append"
+    assert summary.get("run-id") == run_id
+    for key in ("added-data-files", "deleted-data-files", "replace-partitions"):
+        assert key not in summary
+
+
+@pytest.mark.parametrize("opted_in", [False, True], ids=["refused", "opted-in"])
+@pytest.mark.parametrize(("mode", "command"), _NO_OP_CASES)
+def test_a_fenced_row_level_command_that_changes_nothing_publishes_only_when_opted_in(
+    spark, tmp_path, mode, command, opted_in
+):
+    table = "expected_snapshot_row_level_no_op"
+    location = tmp_path / table
+    _create_table(spark, table, location, mode)
+    try:
+        planned = _snapshot_id(location)
+        rows = _rows(spark, table)
+        metadata = _metadata_files(location)
+        settings = {_SESSION_EXPECTED_SNAPSHOT: str(planned), _SESSION_RUN_ID: "no-op"}
+        statement = _NO_OP_COMMANDS[command].format(table=table)
+
+        if opted_in:
+            with _session_settings(spark, {**settings, _SESSION_PUBLISH_EMPTY: "true"}):
+                spark.sql(statement)
+            _assert_empty_append(location, planned, "no-op")
+        else:
+            with _session_settings(spark, settings), pytest.raises(Exception, match="changes no data"):
+                spark.sql(statement)
+            assert _metadata_files(location) == metadata
+        assert _rows(spark, table) == rows
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize("command", list(_NO_OP_COMMANDS))
+def test_an_unfenced_row_level_command_that_changes_nothing_publishes_as_before(spark, tmp_path, command):
+    table = "expected_snapshot_row_level_unfenced_no_op"
+    location = tmp_path / table
+    _create_table(spark, table, location)
+    try:
+        planned = _snapshot_id(location)
+        with _session_settings(spark, {_SESSION_RUN_ID: "unfenced"}):
+            spark.sql(_NO_OP_COMMANDS[command].format(table=table))
+        committed = _current_snapshot(_find_latest_metadata(location))
+        assert committed["parent-snapshot-id"] == planned
+        assert committed["summary"]["operation"] != "append"
+        assert committed["summary"]["run-id"] == "unfenced"
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize("opted_in", [False, True], ids=["refused", "opted-in"])
+def test_a_fenced_dynamic_overwrite_that_changes_nothing_publishes_only_when_opted_in(spark, tmp_path, opted_in):
+    table = "expected_snapshot_dynamic_no_op"
+    location = tmp_path / table
+    _create_table(spark, table, location)
+    try:
+        planned = _snapshot_id(location)
+        metadata = _metadata_files(location)
+        writer = (
+            spark.createDataFrame([(0, "z", 0)], _SCHEMA)
+            .limit(0)
+            .writeTo(table)
+            .option("snapshot-property.run-id", "no-op")
+            .option("expected-snapshot-id", str(planned))
+        )
+        if opted_in:
+            writer.option("publish-empty-snapshot", "true").overwritePartitions()
+            _assert_empty_append(location, planned, "no-op")
+        else:
+            with pytest.raises(Exception, match="changes no data"):
+                writer.overwritePartitions()
+            assert _metadata_files(location) == metadata
+        assert _rows(spark, table) == [(1, "a", 10), (2, "b", 20), (3, "b", 30)]
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
+def test_a_fenced_empty_append_still_commits_without_opting_in(spark, tmp_path):
+    table = "expected_snapshot_empty_append"
+    location = tmp_path / table
+    _create_table(spark, table, location)
+    try:
+        planned = _snapshot_id(location)
+        (
+            spark.createDataFrame([(0, "z", 0)], _SCHEMA)
+            .limit(0)
+            .writeTo(table)
+            .option("snapshot-property.run-id", "no-op")
+            .option("expected-snapshot-id", str(planned))
+            .append()
+        )
+        _assert_empty_append(location, planned, "no-op")
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")

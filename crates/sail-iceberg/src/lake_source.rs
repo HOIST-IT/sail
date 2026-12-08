@@ -988,22 +988,32 @@ pub(crate) async fn plan_iceberg_write(
         IcebergWriterExecOptions::variant_shredding_option_presence(&clean_options);
     let iceberg_options = IcebergWriteOptions::resolve(ctx, clean_options)?;
     let caller_expected_snapshot_id = iceberg_options.caller_expected_snapshot_id;
-    if caller_expected_snapshot_id.is_some() {
-        // Each of these writes either skips its commit or commits without requirements,
-        // so it could not check the snapshot it was asked to expect.
+    let publish_empty_snapshot = iceberg_options.publish_empty_snapshot;
+    // Each of these writes either skips its commit or commits without requirements,
+    // so it could not honor a commit control.
+    for (set, control) in [
+        (
+            caller_expected_snapshot_id.is_some(),
+            "expected snapshot ID",
+        ),
+        (publish_empty_snapshot, "publish-empty-snapshot"),
+    ] {
+        if !set {
+            continue;
+        }
         if matches!(
             mode,
             PhysicalSinkMode::ErrorIfExists | PhysicalSinkMode::IgnoreIfExists
         ) {
             return plan_err!(
-                "Iceberg expected snapshot ID cannot be used with ErrorIfExists or IgnoreIfExists"
+                "Iceberg {control} cannot be used with ErrorIfExists or IgnoreIfExists"
             );
         }
         if replacement.is_some() {
-            return plan_err!("Iceberg expected snapshot ID cannot be used to replace a table");
+            return plan_err!("Iceberg {control} cannot be used to replace a table");
         }
         if defer_commit {
-            return plan_err!("Iceberg expected snapshot ID cannot be used with a deferred commit");
+            return plan_err!("Iceberg {control} cannot be used with a deferred commit");
         }
     }
     if let Some(overwrite_mode) = iceberg_options.overwrite_mode.as_deref()
@@ -1391,7 +1401,8 @@ pub(crate) async fn plan_iceberg_write(
     .with_output(output)
     .with_commit_target(resolved_write_target.commit_target)
     .with_table_replacement(replacement)
-    .with_caller_expected_snapshot_id(caller_expected_snapshot_id);
+    .with_caller_expected_snapshot_id(caller_expected_snapshot_id)
+    .with_publish_empty_snapshot(publish_empty_snapshot);
     if preserve_input_partitions {
         builder = builder.preserve_input_partitions();
     }

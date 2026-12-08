@@ -154,6 +154,22 @@
       keys: [expected-snapshot-id]
       parser: crate::options::parse_expected_snapshot_id
 
+- key: publish_empty_snapshot
+  description: |
+    If `true`, a commit with an expected snapshot ID that changes no data publishes an empty
+    `append` snapshot that carries its snapshot properties. Otherwise such a commit fails.
+    Each overrides the session setting spark.sail.iceberg.publish-empty-snapshot.
+  default:
+    value: "false"
+    parser: crate::options::parsers::parse_bool
+  supported: true
+  rust_type: bool
+  scopes: [write]
+  origins:
+    - type: option
+      keys: [publish-empty-snapshot]
+      parser: crate::options::parsers::parse_bool
+
 - key: overwrite_mode
   description: Select overwrite mode.
   default:

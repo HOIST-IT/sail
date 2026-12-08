@@ -1392,6 +1392,8 @@ message IcebergCommitExecNode {
   optional IcebergOverwriteFilter overwrite_filter = 15;
   // The snapshot the caller of the write requires the commit target to be at.
   optional int64 caller_expected_snapshot_id = 16;
+  // Whether a commit with an expected snapshot that changes no data publishes an empty snapshot.
+  bool publish_empty_snapshot = 17;
 }
 
 message IcebergOverwriteFilter {

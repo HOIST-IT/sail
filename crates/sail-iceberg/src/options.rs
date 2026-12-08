@@ -19,6 +19,8 @@ const SESSION_SNAPSHOT_PROPERTY_PREFIX: &str = "spark.sql.iceberg.snapshot-prope
 /// The session setting behind the `expected-snapshot-id` write option. A row-level command
 /// takes no write options, so this is how it gets one.
 pub(crate) const SESSION_EXPECTED_SNAPSHOT_ID: &str = "spark.sail.iceberg.expected-snapshot-id";
+/// The session setting behind the `publish-empty-snapshot` write option.
+pub(crate) const SESSION_PUBLISH_EMPTY_SNAPSHOT: &str = "spark.sail.iceberg.publish-empty-snapshot";
 
 /// Parses a snapshot ID that a write must find current: a positive decimal integer.
 pub(crate) fn parse_expected_snapshot_id(key: &str, value: &str) -> DataSourceResult<Option<i64>> {
@@ -48,15 +50,29 @@ pub(crate) fn parse_optional_expected_snapshot_id(
     }
 }
 
-/// The expected snapshot ID set for the session, where an empty value counts as unset.
-fn session_expected_snapshot_id(config: &SessionConfig) -> DataSourceResult<Option<i64>> {
+/// The commit controls set for the session: the expected snapshot ID and whether a commit
+/// that changes no data publishes an empty snapshot. An empty value counts as unset.
+fn session_commit_controls(config: &SessionConfig) -> DataSourceResult<(Option<i64>, bool)> {
     let Some(service) = config.get_extension::<SessionConfigService>() else {
-        return Ok(None);
+        return Ok((None, false));
     };
-    match service.get_option(SESSION_EXPECTED_SNAPSHOT_ID)? {
-        Some(value) => parse_optional_expected_snapshot_id(SESSION_EXPECTED_SNAPSHOT_ID, &value),
-        None => Ok(None),
-    }
+    // The service returns exactly one value per key.
+    let mut values = service
+        .get_options(&[SESSION_EXPECTED_SNAPSHOT_ID, SESSION_PUBLISH_EMPTY_SNAPSHOT])?
+        .into_iter();
+    let (expected_snapshot_id, publish_empty_snapshot) =
+        (values.next().flatten(), values.next().flatten());
+    let expected_snapshot_id = match expected_snapshot_id.as_deref() {
+        Some(value) => parse_optional_expected_snapshot_id(SESSION_EXPECTED_SNAPSHOT_ID, value)?,
+        None => None,
+    };
+    let publish_empty_snapshot = match publish_empty_snapshot.as_deref() {
+        Some(value) if !value.is_empty() => {
+            parsers::parse_bool(SESSION_PUBLISH_EMPTY_SNAPSHOT, value)?
+        }
+        _ => false,
+    };
+    Ok((expected_snapshot_id, publish_empty_snapshot))
 }
 
 fn is_snapshot_property_option(key: &str) -> bool {
@@ -181,8 +197,10 @@ impl ResolveOptions for r#gen::IcebergWriteOptions {
         let mut snapshot_properties = session_snapshot_properties(ctx.config())?;
         snapshot_properties.extend(snapshot_properties_from_options(&options)?);
         partial.snapshot_properties = Some(snapshot_properties);
-        // Like the snapshot properties, the session expectation is the lowest layer.
-        partial.caller_expected_snapshot_id = Some(session_expected_snapshot_id(ctx.config())?);
+        // Like the snapshot properties, the session commit controls are the lowest layer.
+        let (expected_snapshot_id, publish_empty_snapshot) = session_commit_controls(ctx.config())?;
+        partial.caller_expected_snapshot_id = Some(expected_snapshot_id);
+        partial.publish_empty_snapshot = Some(publish_empty_snapshot);
         let mut selected_branch: Option<String> = None;
         for layer in options {
             if let OptionLayer::OptionList { items } = &layer {
@@ -339,6 +357,35 @@ mod tests {
                 "{value:?}: {result:?}"
             );
         }
+    }
+
+    #[test]
+    fn publish_empty_snapshot_write_option_overrides_the_session() -> DataSourceResult<()> {
+        let resolve = |settings: &[(&str, &str)], option: Option<&str>| {
+            let items = option
+                .map(|value| vec![("Publish-Empty-Snapshot".to_string(), value.to_string())])
+                .unwrap_or_default();
+            r#gen::IcebergWriteOptions::resolve(
+                &settings_state(settings),
+                vec![OptionLayer::OptionList { items }],
+            )
+            .map(|options| options.publish_empty_snapshot)
+        };
+        let session = [(SESSION_PUBLISH_EMPTY_SNAPSHOT, "true")];
+        assert!(!resolve(&[], None)?);
+        assert!(resolve(&[], Some("true"))?);
+        assert!(resolve(&session, None)?);
+        assert!(!resolve(&session, Some("false"))?);
+        assert!(!resolve(&[(SESSION_PUBLISH_EMPTY_SNAPSHOT, "")], None)?);
+        assert!(matches!(
+            resolve(&[], Some("maybe")),
+            Err(DataSourceError::InvalidOption { .. })
+        ));
+        assert!(matches!(
+            resolve(&[(SESSION_PUBLISH_EMPTY_SNAPSHOT, "maybe")], None),
+            Err(DataSourceError::InvalidOption { .. })
+        ));
+        Ok(())
     }
 
     #[test]
