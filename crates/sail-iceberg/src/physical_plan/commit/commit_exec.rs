@@ -152,6 +152,8 @@ fn initializes_catalog_metadata_pointer(
 /// A row-level command publishes an empty snapshot of its own kind when it changes no data, and
 /// some writes skip their commit. A caller that expects a snapshot records progress in the
 /// commit, so it must know that nothing was published unless it asked for an empty snapshot.
+/// Without an expected snapshot, asking for an empty snapshot only publishes a commit that
+/// would be skipped; a commit that publishes anyway keeps its own kind and summary.
 /// An insert-only MERGE commits as an append, so its writer's action summary tells it apart
 /// from a write.
 fn empty_commit_is_controlled(
@@ -161,18 +163,17 @@ fn empty_commit_is_controlled(
     caller_expected_snapshot_id: Option<i64>,
     publish_empty_snapshot: bool,
 ) -> bool {
-    (caller_expected_snapshot_id.is_some() || publish_empty_snapshot)
-        && (skips_empty_commit
-            || matches!(
-                row_level_operation,
-                Some(IcebergOperation::Update | IcebergOperation::Delete | IcebergOperation::Merge)
-            )
-            || matches!(
-                snapshot_update_kind,
-                SnapshotUpdateKind::Truncate
-                    | SnapshotUpdateKind::RowDelta
-                    | SnapshotUpdateKind::RowLevelRewrite
-            ))
+    let row_level = matches!(
+        row_level_operation,
+        Some(IcebergOperation::Update | IcebergOperation::Delete | IcebergOperation::Merge)
+    ) || matches!(
+        snapshot_update_kind,
+        SnapshotUpdateKind::Truncate
+            | SnapshotUpdateKind::RowDelta
+            | SnapshotUpdateKind::RowLevelRewrite
+    );
+    (caller_expected_snapshot_id.is_some() && (skips_empty_commit || row_level))
+        || (publish_empty_snapshot && skips_empty_commit)
 }
 
 /// The snapshot that the commit with `commit_id` published, if the table metadata has one.
@@ -210,8 +211,8 @@ pub struct IcebergCommitExec {
     /// `expected_snapshot_id`, which Sail plans for its own validation, it is always a
     /// requirement of the commit.
     caller_expected_snapshot_id: Option<i64>,
-    /// Whether a commit with an expected snapshot that changes no data publishes an empty
-    /// `append` snapshot rather than failing.
+    /// Whether a commit that changes no data publishes an empty `append` snapshot: with an
+    /// expected snapshot instead of failing, without one only instead of being skipped.
     publish_empty_snapshot: bool,
     table_replacement: Option<crate::operations::replacement::IcebergTableReplacement>,
     removed_data_file_paths: Vec<String>,
@@ -3366,6 +3367,55 @@ mod tests {
                 .await
                 .expect("the overwrite publishes an empty append");
             assert_empty_append(&table, planned_id).await;
+        });
+    }
+
+    #[test]
+    fn without_an_expected_snapshot_publish_empty_snapshot_only_publishes_a_skipped_commit() {
+        futures::executor::block_on(async {
+            let table = MemoryTable::create("unfenced-empty-commit").await;
+            table
+                .run(table.commit(Some("data/a.parquet"), SnapshotUpdateKind::FastAppend))
+                .await
+                .expect("first append");
+            // A row-level commit that changes no data publishes anyway, so it keeps its kind.
+            for kind in [
+                SnapshotUpdateKind::RowLevelRewrite,
+                SnapshotUpdateKind::RowDelta,
+                SnapshotUpdateKind::Truncate,
+            ] {
+                let parent = table.current_snapshot_id().await;
+                table
+                    .run(
+                        table
+                            .annotated_commit(None, kind, &[("run-id", "empty")])
+                            .with_publish_empty_snapshot(true),
+                    )
+                    .await
+                    .expect("the commit publishes its own snapshot");
+                let committed = table.metadata().await;
+                let snapshot = committed.current_snapshot().expect("current snapshot");
+                assert_eq!(snapshot.parent_snapshot_id(), Some(parent), "{kind:?}");
+                assert_ne!(snapshot.summary().operation, Operation::Append, "{kind:?}");
+            }
+
+            // An empty dynamic overwrite is skipped without the setting.
+            let parent = table.current_snapshot_id().await;
+            table
+                .run(
+                    table
+                        .annotated_commit(
+                            None,
+                            SnapshotUpdateKind::CopyOnWrite,
+                            &[("run-id", "empty")],
+                        )
+                        .with_dynamic_partition_overwrite(true)
+                        .with_expected_snapshot_id(Some(Some(parent)))
+                        .with_publish_empty_snapshot(true),
+                )
+                .await
+                .expect("the overwrite publishes an empty append");
+            assert_empty_append(&table, parent).await;
         });
     }
 

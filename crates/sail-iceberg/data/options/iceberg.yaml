@@ -156,9 +156,11 @@
 
 - key: publish_empty_snapshot
   description: |
-    If `true`, a commit with an expected snapshot ID that changes no data publishes an empty
-    `append` snapshot that carries its snapshot properties. Otherwise such a commit fails.
-    Each overrides the session setting spark.sail.iceberg.publish-empty-snapshot.
+    If `true`, a commit that changes no data publishes an empty `append` snapshot that carries
+    its snapshot properties when it has an expected snapshot ID, which would otherwise make it
+    fail, or when it would otherwise be skipped. A commit without an expected snapshot ID that
+    publishes a snapshot of its own anyway keeps that snapshot. Each overrides the session
+    setting spark.sail.iceberg.publish-empty-snapshot.
   default:
     value: "false"
     parser: crate::options::parsers::parse_bool

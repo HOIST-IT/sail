@@ -380,6 +380,25 @@ def test_an_unfenced_row_level_command_that_changes_nothing_publishes_as_before(
         spark.sql(f"DROP TABLE IF EXISTS {table}")
 
 
+def test_an_unfenced_delete_that_matches_nothing_keeps_its_delete_snapshot_when_publish_empty_is_set(spark, tmp_path):
+    table = "expected_snapshot_unfenced_publish_empty_delete"
+    location = tmp_path / table
+    _create_table(spark, table, location)
+    try:
+        planned = _snapshot_id(location)
+        # File statistics exclude every file, so the DELETE commits without a writer.
+        with _session_settings(spark, {_SESSION_PUBLISH_EMPTY: "true", _SESSION_RUN_ID: "unfenced"}):
+            spark.sql(_NO_OP_COMMANDS["metadata-delete"].format(table=table))
+        committed = _current_snapshot(_find_latest_metadata(location))
+        assert committed["parent-snapshot-id"] == planned
+        summary = committed["summary"]
+        assert summary["operation"] == "delete"
+        assert summary["deleted-data-files"] == "0"
+        assert summary["run-id"] == "unfenced"
+    finally:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
 @pytest.mark.parametrize("opted_in", [False, True], ids=["refused", "opted-in"])
 def test_a_fenced_dynamic_overwrite_that_changes_nothing_publishes_only_when_opted_in(spark, tmp_path, opted_in):
     table = "expected_snapshot_dynamic_no_op"

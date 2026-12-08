@@ -102,8 +102,8 @@ impl<'a> IcebergPlanBuilder<'a> {
         self
     }
 
-    /// Whether a commit with an expected snapshot that changes no data publishes an empty
-    /// snapshot rather than failing.
+    /// Whether a commit that changes no data publishes an empty snapshot: with an expected
+    /// snapshot instead of failing, without one only instead of being skipped.
     pub fn with_publish_empty_snapshot(mut self, enabled: bool) -> Self {
         self.publish_empty_snapshot = enabled;
         self
