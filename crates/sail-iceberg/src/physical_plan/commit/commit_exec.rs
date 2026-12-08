@@ -3424,12 +3424,15 @@ mod tests {
         futures::executor::block_on(async {
             let table = MemoryTable::create("retried-commit").await;
             // The first commit bootstraps the first snapshot, the second builds on it.
-            for path in ["data/a.parquet", "data/b.parquet"] {
+            for (path, other_path) in [
+                ("data/a.parquet", "data/c.parquet"),
+                ("data/b.parquet", "data/d.parquet"),
+            ] {
                 let commit = table.commit(Some(path), SnapshotUpdateKind::FastAppend);
                 let commit_id = commit.commit_id().to_string();
                 table.run(commit).await.expect("first attempt");
-                let published = table.metadata().await;
-                let summary = published
+                let first_attempt = table.metadata().await;
+                let summary = first_attempt
                     .current_snapshot()
                     .expect("current snapshot")
                     .summary();
@@ -3439,6 +3442,13 @@ mod tests {
                         .get(crate::spec::snapshots::summary::COMMIT_ID),
                     Some(&commit_id)
                 );
+                // Another statement commits before the task is retried, so the snapshot of the
+                // first attempt is no longer the current one.
+                table
+                    .run(table.commit(Some(other_path), SnapshotUpdateKind::FastAppend))
+                    .await
+                    .expect("another statement");
+                let published = table.metadata().await;
 
                 // Every attempt of the same commit task decodes the same commit ID.
                 let batches = table
