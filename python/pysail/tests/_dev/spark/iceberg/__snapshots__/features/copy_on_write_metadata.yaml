@@ -61,6 +61,7 @@ data:
       added-data-files: '1'
       added-records: '1'
       operation: append
+      sail.commit-id: <commit-id>
       spark.insert.num-inserted-rows: '1'
       total-data-files: '1'
       total-delete-files: '0'
@@ -78,6 +79,7 @@ data:
       deleted-data-files: '0'
       deleted-records: '0'
       operation: append
+      sail.commit-id: <commit-id>
       spark.merge-into.num-target-rows-copied: '0'
       spark.merge-into.num-target-rows-deleted: '0'
       spark.merge-into.num-target-rows-inserted: '1'
@@ -135,6 +137,7 @@ data:
   deleted-data-files: '0'
   deleted-records: '0'
   operation: append
+  sail.commit-id: <commit-id>
   spark.merge-into.num-target-rows-copied: '0'
   spark.merge-into.num-target-rows-deleted: '0'
   spark.merge-into.num-target-rows-inserted: '1'
@@ -200,6 +203,7 @@ data:
       added-data-files: '1'
       added-records: '1'
       operation: append
+      sail.commit-id: <commit-id>
       spark.insert.num-inserted-rows: '1'
       total-data-files: '1'
       total-delete-files: '0'
@@ -218,6 +222,7 @@ data:
       deleted-data-files: '0'
       deleted-records: '0'
       operation: append
+      sail.commit-id: <commit-id>
       spark.merge-into.num-target-rows-copied: '0'
       spark.merge-into.num-target-rows-deleted: '0'
       spark.merge-into.num-target-rows-inserted: '1'
@@ -278,6 +283,7 @@ data:
   deleted-data-files: '0'
   deleted-records: '0'
   operation: append
+  sail.commit-id: <commit-id>
   spark.merge-into.num-target-rows-copied: '0'
   spark.merge-into.num-target-rows-deleted: '0'
   spark.merge-into.num-target-rows-inserted: '1'
@@ -373,6 +379,7 @@ data:
       added-data-files: '1'
       added-records: '2'
       operation: append
+      sail.commit-id: <commit-id>
       spark.insert.num-inserted-rows: '2'
       total-data-files: '1'
       total-delete-files: '0'
@@ -388,6 +395,7 @@ data:
       added-data-files: '1'
       added-records: '2'
       operation: append
+      sail.commit-id: <commit-id>
       spark.insert.num-inserted-rows: '2'
       total-data-files: '2'
       total-delete-files: '0'
@@ -405,6 +413,7 @@ data:
       deleted-data-files: '1'
       deleted-records: '2'
       operation: overwrite
+      sail.commit-id: <commit-id>
       spark.delete.num-copied-rows: '1'
       spark.delete.num-deleted-rows: '1'
       total-data-files: '2'
@@ -489,6 +498,7 @@ data:
   deleted-data-files: '1'
   deleted-records: '2'
   operation: overwrite
+  sail.commit-id: <commit-id>
   spark.delete.num-copied-rows: '1'
   spark.delete.num-deleted-rows: '1'
   total-data-files: '2'
@@ -578,6 +588,7 @@ data:
       added-data-files: '1'
       added-records: '2'
       operation: append
+      sail.commit-id: <commit-id>
       spark.insert.num-inserted-rows: '2'
       total-data-files: '1'
       total-delete-files: '0'
@@ -593,6 +604,7 @@ data:
       added-data-files: '1'
       added-records: '2'
       operation: append
+      sail.commit-id: <commit-id>
       spark.insert.num-inserted-rows: '2'
       total-data-files: '2'
       total-delete-files: '0'
@@ -610,6 +622,7 @@ data:
       deleted-data-files: '1'
       deleted-records: '2'
       operation: overwrite
+      sail.commit-id: <commit-id>
       spark.merge-into.num-target-rows-copied: '1'
       spark.merge-into.num-target-rows-deleted: '0'
       spark.merge-into.num-target-rows-inserted: '0'
@@ -700,6 +713,7 @@ data:
   deleted-data-files: '1'
   deleted-records: '2'
   operation: overwrite
+  sail.commit-id: <commit-id>
   spark.merge-into.num-target-rows-copied: '1'
   spark.merge-into.num-target-rows-deleted: '0'
   spark.merge-into.num-target-rows-inserted: '0'
@@ -795,6 +809,7 @@ data:
       added-data-files: '1'
       added-records: '2'
       operation: append
+      sail.commit-id: <commit-id>
       spark.insert.num-inserted-rows: '2'
       total-data-files: '1'
       total-delete-files: '0'
@@ -810,6 +825,7 @@ data:
       added-data-files: '1'
       added-records: '2'
       operation: append
+      sail.commit-id: <commit-id>
       spark.insert.num-inserted-rows: '2'
       total-data-files: '2'
       total-delete-files: '0'
@@ -827,6 +843,7 @@ data:
       deleted-data-files: '1'
       deleted-records: '2'
       operation: overwrite
+      sail.commit-id: <commit-id>
       spark.update.num-copied-rows: '1'
       spark.update.num-updated-rows: '1'
       total-data-files: '2'
@@ -911,6 +928,7 @@ data:
   deleted-data-files: '1'
   deleted-records: '2'
   operation: overwrite
+  sail.commit-id: <commit-id>
   spark.update.num-copied-rows: '1'
   spark.update.num-updated-rows: '1'
   total-data-files: '2'
@@ -982,6 +1000,7 @@ data:
       added-data-files: '1'
       added-records: '2'
       operation: append
+      sail.commit-id: <commit-id>
       spark.insert.num-inserted-rows: '2'
       total-data-files: '1'
       total-delete-files: '0'
@@ -998,6 +1017,7 @@ data:
       added-data-files: '1'
       added-records: '2'
       operation: append
+      sail.commit-id: <commit-id>
       spark.insert.num-inserted-rows: '2'
       total-data-files: '2'
       total-delete-files: '0'
@@ -1016,6 +1036,7 @@ data:
       deleted-data-files: '1'
       deleted-records: '2'
       operation: overwrite
+      sail.commit-id: <commit-id>
       spark.delete.num-copied-rows: '1'
       spark.delete.num-deleted-rows: '1'
       total-data-files: '2'
@@ -1103,6 +1124,7 @@ data:
   deleted-data-files: '1'
   deleted-records: '2'
   operation: overwrite
+  sail.commit-id: <commit-id>
   spark.delete.num-copied-rows: '1'
   spark.delete.num-deleted-rows: '1'
   total-data-files: '2'
@@ -1174,6 +1196,7 @@ data:
       added-data-files: '1'
       added-records: '2'
       operation: append
+      sail.commit-id: <commit-id>
       spark.insert.num-inserted-rows: '2'
       total-data-files: '1'
       total-delete-files: '0'
@@ -1190,6 +1213,7 @@ data:
       added-data-files: '1'
       added-records: '2'
       operation: append
+      sail.commit-id: <commit-id>
       spark.insert.num-inserted-rows: '2'
       total-data-files: '2'
       total-delete-files: '0'
@@ -1208,6 +1232,7 @@ data:
       deleted-data-files: '1'
       deleted-records: '2'
       operation: overwrite
+      sail.commit-id: <commit-id>
       spark.merge-into.num-target-rows-copied: '1'
       spark.merge-into.num-target-rows-deleted: '0'
       spark.merge-into.num-target-rows-inserted: '0'
@@ -1301,6 +1326,7 @@ data:
   deleted-data-files: '1'
   deleted-records: '2'
   operation: overwrite
+  sail.commit-id: <commit-id>
   spark.merge-into.num-target-rows-copied: '1'
   spark.merge-into.num-target-rows-deleted: '0'
   spark.merge-into.num-target-rows-inserted: '0'
@@ -1378,6 +1404,7 @@ data:
       added-data-files: '1'
       added-records: '2'
       operation: append
+      sail.commit-id: <commit-id>
       spark.insert.num-inserted-rows: '2'
       total-data-files: '1'
       total-delete-files: '0'
@@ -1394,6 +1421,7 @@ data:
       added-data-files: '1'
       added-records: '2'
       operation: append
+      sail.commit-id: <commit-id>
       spark.insert.num-inserted-rows: '2'
       total-data-files: '2'
       total-delete-files: '0'
@@ -1412,6 +1440,7 @@ data:
       deleted-data-files: '1'
       deleted-records: '2'
       operation: overwrite
+      sail.commit-id: <commit-id>
       spark.update.num-copied-rows: '1'
       spark.update.num-updated-rows: '1'
       total-data-files: '2'
@@ -1499,6 +1528,7 @@ data:
   deleted-data-files: '1'
   deleted-records: '2'
   operation: overwrite
+  sail.commit-id: <commit-id>
   spark.update.num-copied-rows: '1'
   spark.update.num-updated-rows: '1'
   total-data-files: '2'
