@@ -406,8 +406,9 @@ impl PlanResolver<'_> {
                 mut column_match,
             } => {
                 // A target that exists ends such a write here, before its commit could honor
-                // a commit control.
+                // a commit control. Without a format the target may be an Iceberg table.
                 if matches!(mode, WriteMode::ErrorIfExists | WriteMode::IgnoreIfExists)
+                    && (write_format.is_empty() || write_format.eq_ignore_ascii_case("iceberg"))
                     && let Some(option) = ICEBERG_COMMIT_CONTROL_OPTIONS
                         .iter()
                         .find(|option| Self::has_direct_option(&sink_info.options, option))
