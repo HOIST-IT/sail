@@ -142,7 +142,10 @@
   description: |
     Require the snapshot the write commits on to be this positive snapshot ID, when the write
     is planned and again at commit. Each overrides the session setting
-    spark.sail.iceberg.expected-snapshot-id.
+    spark.sail.iceberg.expected-snapshot-id. A write with ErrorIfExists or IgnoreIfExists
+    refuses the option. With the session setting, an IgnoreIfExists write to a catalog table
+    that exists is skipped with no error and no commit, while such a write to a path refuses
+    the setting.
   default:
     value: ""
     parser: crate::options::parse_optional_expected_snapshot_id
