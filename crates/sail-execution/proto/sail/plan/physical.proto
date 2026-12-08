@@ -1390,13 +1390,14 @@ message IcebergCommitExecNode {
   // Whether the target branch may be auto-created if missing (e.g. spark.wap.branch).
   bool create_branch_if_missing = 14;
   optional IcebergOverwriteFilter overwrite_filter = 15;
+  // Fields this fork adds start at 1000, so a field upstream adds later cannot take their numbers.
   // The snapshot the caller of the write requires the commit target to be at.
-  optional int64 caller_expected_snapshot_id = 16;
+  optional int64 caller_expected_snapshot_id = 1000;
   // Whether a commit that changes no data publishes an empty snapshot: with an expected snapshot
   // instead of failing, without one only instead of being skipped.
-  bool publish_empty_snapshot = 17;
+  bool publish_empty_snapshot = 1001;
   // The statement the commit belongs to, the same for every attempt of the commit task.
-  optional string commit_id = 18;
+  optional string commit_id = 1002;
 }
 
 message IcebergOverwriteFilter {
