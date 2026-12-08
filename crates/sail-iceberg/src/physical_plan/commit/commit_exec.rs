@@ -35,6 +35,7 @@ use crate::lake_source::{
     catalog_managed_iceberg_from_properties, metadata_location_from_properties,
     resolve_iceberg_metadata_location,
 };
+use crate::operation_metrics::IcebergOperation;
 use crate::operations::bootstrap::{
     NewTableMetadataStyle, bootstrap_new_table_with_style, prepare_bootstrap_snapshot,
 };
@@ -151,14 +152,21 @@ fn initializes_catalog_metadata_pointer(
 /// A row-level command publishes an empty snapshot of its own kind when it changes no data, and
 /// some writes skip their commit. A caller that expects a snapshot records progress in the
 /// commit, so it must know that nothing was published unless it asked for an empty snapshot.
+/// An insert-only MERGE commits as an append, so its writer's action summary tells it apart
+/// from a write.
 fn empty_commit_is_controlled(
     snapshot_update_kind: SnapshotUpdateKind,
+    row_level_operation: Option<IcebergOperation>,
     skips_empty_commit: bool,
     caller_expected_snapshot_id: Option<i64>,
     publish_empty_snapshot: bool,
 ) -> bool {
     (caller_expected_snapshot_id.is_some() || publish_empty_snapshot)
         && (skips_empty_commit
+            || matches!(
+                row_level_operation,
+                Some(IcebergOperation::Update | IcebergOperation::Delete | IcebergOperation::Merge)
+            )
             || matches!(
                 snapshot_update_kind,
                 SnapshotUpdateKind::Truncate
@@ -1247,6 +1255,10 @@ impl ExecutionPlan for IcebergCommitExec {
                 if changes_no_data
                     && empty_commit_is_controlled(
                         snapshot_update_kind,
+                        commit_info
+                            .action_summary
+                            .as_ref()
+                            .and_then(|summary| summary.properties().operation()),
                         skips_empty_commit,
                         caller_expected_snapshot_id,
                         publish_empty_snapshot,
@@ -3011,29 +3023,10 @@ mod tests {
     }
 
     impl MemoryTable {
-        async fn create(name: &str) -> Self {
+        /// A table location with no metadata yet.
+        fn location(name: &str) -> Self {
             let url = Url::parse(&format!("file:///tmp/{name}/")).expect("table URL");
             let memory = Arc::new(object_store::memory::InMemory::new());
-            let store: Arc<dyn ObjectStore> = memory.clone();
-            let store_ctx = StoreContext::new(store, &url).expect("store context");
-            let schema = IcebergSchema::builder()
-                .with_fields([Arc::new(NestedField::required(
-                    1,
-                    "id",
-                    Type::Primitive(PrimitiveType::Int),
-                ))])
-                .build()
-                .expect("schema");
-            crate::operations::bootstrap::bootstrap_empty_table_metadata(
-                &url,
-                &store_ctx,
-                schema,
-                PartitionSpec::unpartitioned_spec(),
-                &Self::properties(),
-                NewTableMetadataStyle::Hadoop,
-            )
-            .await
-            .expect("bootstrap metadata");
             let context = SessionContext::new();
             context.runtime_env().register_object_store(
                 &Url::parse("file:///").expect("file store URL"),
@@ -3046,15 +3039,45 @@ mod tests {
             }
         }
 
+        async fn create(name: &str) -> Self {
+            let table = Self::location(name);
+            let store: Arc<dyn ObjectStore> = table.memory.clone();
+            let store_ctx = StoreContext::new(store, &table.url).expect("store context");
+            crate::operations::bootstrap::bootstrap_empty_table_metadata(
+                &table.url,
+                &store_ctx,
+                Self::schema(),
+                PartitionSpec::unpartitioned_spec(),
+                &Self::properties(),
+                NewTableMetadataStyle::Hadoop,
+            )
+            .await
+            .expect("bootstrap metadata");
+            table
+        }
+
+        fn schema() -> IcebergSchema {
+            IcebergSchema::builder()
+                .with_fields([Arc::new(NestedField::required(
+                    1,
+                    "id",
+                    Type::Primitive(PrimitiveType::Int),
+                ))])
+                .build()
+                .expect("schema")
+        }
+
         fn properties() -> Vec<(String, String)> {
             vec![("format-version".to_string(), "2".to_string())]
         }
 
-        /// Writer output that adds the data file at `path`, or no file at all.
+        /// Writer output that adds the data file at `path`, or no file at all, with commit
+        /// metadata that `customize` may extend.
         fn writer_output(
             &self,
             path: Option<&str>,
             snapshot_properties: &[(&str, &str)],
+            customize: impl FnOnce(&mut CommitMeta),
         ) -> Arc<dyn ExecutionPlan> {
             let schema = iceberg_action_schema().expect("action schema");
             let files = path
@@ -3064,22 +3087,22 @@ mod tests {
                     vec![file]
                 })
                 .unwrap_or_default();
-            let row_count = files.len() as u64;
+            let mut meta = CommitMeta {
+                table_uri: self.url.to_string(),
+                row_count: files.len() as u64,
+                table_properties: Self::properties(),
+                snapshot_properties: snapshot_properties
+                    .iter()
+                    .map(|(key, value)| (key.to_string(), value.to_string()))
+                    .collect(),
+                ..Default::default()
+            };
+            customize(&mut meta);
             let batch = datafusion::arrow::compute::concat_batches(
                 &schema,
                 &[
                     encode_add_data_files(files).expect("add action"),
-                    encode_commit_meta(CommitMeta {
-                        table_uri: self.url.to_string(),
-                        row_count,
-                        table_properties: Self::properties(),
-                        snapshot_properties: snapshot_properties
-                            .iter()
-                            .map(|(key, value)| (key.to_string(), value.to_string()))
-                            .collect(),
-                        ..Default::default()
-                    })
-                    .expect("commit metadata"),
+                    encode_commit_meta(meta).expect("commit metadata"),
                 ],
             )
             .expect("writer actions");
@@ -3097,10 +3120,25 @@ mod tests {
             snapshot_properties: &[(&str, &str)],
         ) -> IcebergCommitExec {
             IcebergCommitExec::new(
-                self.writer_output(path, snapshot_properties),
+                self.writer_output(path, snapshot_properties, |_| {}),
                 self.url.clone(),
                 None,
                 kind,
+            )
+        }
+
+        /// The commit of an insert-only MERGE, which appends what it inserts.
+        fn insert_only_merge_commit(&self, path: Option<&str>) -> IcebergCommitExec {
+            let output = self.writer_output(path, &[("run-id", "empty")], |meta| {
+                meta.action_summary = Some(crate::operation_metrics::IcebergActionSummary::new(
+                    IcebergOperation::Merge,
+                ));
+            });
+            IcebergCommitExec::new(
+                output,
+                self.url.clone(),
+                None,
+                SnapshotUpdateKind::FastAppend,
             )
         }
 
@@ -3358,6 +3396,58 @@ mod tests {
                 .await
                 .expect("another statement");
             assert_eq!(table.metadata().await.snapshots.len(), before + 1);
+        });
+    }
+
+    #[test]
+    fn a_fenced_insert_only_merge_that_inserts_nothing_fails_unless_it_publishes_an_empty_append() {
+        futures::executor::block_on(async {
+            let table = MemoryTable::create("empty-insert-only-merge").await;
+            table
+                .run(table.commit(Some("data/a.parquet"), SnapshotUpdateKind::FastAppend))
+                .await
+                .expect("first append");
+            let planned = table.metadata().await;
+            let planned_id = planned.current_snapshot_id.expect("current snapshot");
+
+            let error = table
+                .run(
+                    table
+                        .insert_only_merge_commit(None)
+                        .with_caller_expected_snapshot_id(Some(planned_id)),
+                )
+                .await
+                .expect_err("a fenced MERGE that inserts nothing must fail");
+            assert!(error.to_string().contains("changes no data"), "{error}");
+            assert_eq!(table.metadata().await.snapshots, planned.snapshots);
+
+            table
+                .run(
+                    table
+                        .insert_only_merge_commit(None)
+                        .with_caller_expected_snapshot_id(Some(planned_id))
+                        .with_publish_empty_snapshot(true),
+                )
+                .await
+                .expect("the MERGE publishes an empty append");
+            assert_empty_append(&table, planned_id).await;
+            let appended = table.metadata().await.current_snapshot_id;
+
+            // A fenced append of nothing still publishes, as it always did.
+            table
+                .run(
+                    table
+                        .annotated_commit(
+                            None,
+                            SnapshotUpdateKind::FastAppend,
+                            &[("run-id", "empty")],
+                        )
+                        .with_caller_expected_snapshot_id(appended),
+                )
+                .await
+                .expect("an empty fenced append publishes");
+            let parent = appended.expect("current snapshot");
+            assert_empty_append(&table, parent).await;
         });
     }
 }

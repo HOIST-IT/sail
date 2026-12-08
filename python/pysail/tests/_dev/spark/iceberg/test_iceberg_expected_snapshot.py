@@ -313,7 +313,16 @@ _NO_OP_COMMANDS = {
     "delete": "DELETE FROM {table} WHERE id = 99",
     "metadata-delete": "DELETE FROM {table} WHERE category = 'z'",
 }
-_NO_OP_CASES = [(mode, command) for mode in _ROW_LEVEL_MODES for command in _NO_OP_COMMANDS]
+# An insert-only MERGE commits as an append, so it needs the same rule as the commands above.
+_FENCED_NO_OP_COMMANDS = {
+    **_NO_OP_COMMANDS,
+    "insert-only-merge": """
+        MERGE INTO {table} t USING (SELECT 1L AS id, 'a' AS category, 10L AS value) s
+        ON t.id = s.id
+        WHEN NOT MATCHED THEN INSERT *
+        """,
+}
+_NO_OP_CASES = [(mode, command) for mode in _ROW_LEVEL_MODES for command in _FENCED_NO_OP_COMMANDS]
 
 
 def _assert_empty_append(location, parent, run_id):
@@ -339,7 +348,7 @@ def test_a_fenced_row_level_command_that_changes_nothing_publishes_only_when_opt
         rows = _rows(spark, table)
         metadata = _metadata_files(location)
         settings = {_SESSION_EXPECTED_SNAPSHOT: str(planned), _SESSION_RUN_ID: "no-op"}
-        statement = _NO_OP_COMMANDS[command].format(table=table)
+        statement = _FENCED_NO_OP_COMMANDS[command].format(table=table)
 
         if opted_in:
             with _session_settings(spark, {**settings, _SESSION_PUBLISH_EMPTY: "true"}):
