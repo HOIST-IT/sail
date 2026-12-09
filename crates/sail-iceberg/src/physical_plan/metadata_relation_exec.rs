@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::SchemaRef;
@@ -161,7 +163,7 @@ impl ExecutionPlan for IcebergMetadataRelationExec {
                     Some(scan.metadata_location.clone())).await?;
                 let mut remaining = scan.limit.unwrap_or(usize::MAX);
                 if let MetadataScanSource::ManifestEntries { snapshot, groups, selection } = &scan.source {
-                    if let SnapshotScope::Id(id) = snapshot
+                    if let SnapshotScope::Snapshot(id) = snapshot
                         && !table.metadata().snapshots.iter().any(|snapshot| snapshot.snapshot_id() == *id) {
                         Err(datafusion::common::exec_datafusion_err!("Snapshot with id {id} not found in pinned metadata"))?;
                     }

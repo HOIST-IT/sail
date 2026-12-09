@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use sail_common::actor::{Actor, ActorAction, ActorContext};
 
 use crate::task_runner::{TaskRunnerActor, TaskRunnerComponents, TaskRunnerMessage};
@@ -13,13 +15,17 @@ impl Actor for TaskRunnerActor {
     fn new(options: Self::Options) -> Self {
         let TaskRunnerComponents {
             session_id,
+            runtime,
             extensions,
             placement,
         } = options;
         Self {
             session_id,
+            runtime,
             signals: Default::default(),
+            deferred_running: Default::default(),
             tasks: Default::default(),
+            job_contexts: Default::default(),
             extensions,
             placement,
         }
@@ -45,22 +51,25 @@ impl Actor for TaskRunnerActor {
                 let _ = result.send(output);
                 ActorAction::Continue
             }
-            TaskRunnerMessage::StopTask { key } => self.handle_stop_task(key),
+            TaskRunnerMessage::StopTask { key } => self.handle_stop_task(ctx, key),
             TaskRunnerMessage::ReportTaskStatus {
                 key,
                 status,
                 message,
                 cause,
             } => self.handle_report_task_status(ctx, key, status, message, cause),
-            TaskRunnerMessage::ProbePendingLocalStream { key } => {
-                self.handle_probe_pending_local_stream(key)
+            TaskRunnerMessage::ProbePendingLocalStream { key, probe } => {
+                self.handle_probe_pending_local_stream(key, probe)
             }
             TaskRunnerMessage::CreateLocalStream {
                 key,
+                channels,
                 replicas,
+                bounded,
                 schema,
                 result,
-            } => self.handle_create_local_stream(key, replicas, schema, result),
+            } => self
+                .handle_create_local_stream(ctx, key, channels, replicas, bounded, schema, result),
             TaskRunnerMessage::CreateStorageStream {
                 key,
                 schema,
@@ -79,14 +88,14 @@ impl Actor for TaskRunnerActor {
                 schema,
                 result,
             } => self.handle_fetch_driver_stream(ctx, key, schema, result),
-            TaskRunnerMessage::FetchWorkerStream {
+            TaskRunnerMessage::FetchWorkerStreams {
                 worker_id,
-                key,
+                keys,
                 schema,
                 result,
-            } => self.handle_fetch_worker_stream(ctx, worker_id, key, schema, result),
-            TaskRunnerMessage::FetchLocalStream { key, result } => {
-                self.handle_fetch_local_stream(ctx, key, result)
+            } => self.handle_fetch_worker_streams(ctx, worker_id, keys, schema, result),
+            TaskRunnerMessage::FetchLocalStreams { keys, result } => {
+                self.handle_fetch_local_streams(ctx, keys, result)
             }
             TaskRunnerMessage::FetchStorageStream {
                 key,

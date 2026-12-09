@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -14,6 +16,7 @@ use crate::function::common::ScalarFunction;
 
 mod aggregate;
 pub(crate) mod common;
+pub(crate) mod datetime_utils;
 mod generator;
 mod metadata;
 mod scalar;
@@ -32,6 +35,9 @@ lazy_static! {
     pub static ref BUILT_IN_TABLE_FUNCTIONS: HashMap<&'static str, Arc<TableFunction>> =
         HashMap::from_iter(table::list_built_in_table_functions());
 }
+
+pub(crate) const TABLE_CHANGES: &str = "table_changes";
+pub(crate) const TABLE_CHANGES_BY_PATH: &str = "table_changes_by_path";
 
 const BUILT_IN_OPERATOR_FUNCTION_NAMES: &[&str] = &["<>", "between", "||"];
 
@@ -284,6 +290,7 @@ fn list_built_in_function_names() -> Vec<&'static str> {
         .copied()
         .chain(aggregate::list_built_in_aggregate_function_names())
         .chain(window::list_built_in_window_function_names())
+        .chain([TABLE_CHANGES, TABLE_CHANGES_BY_PATH])
         .chain(BUILT_IN_OPERATOR_FUNCTION_NAMES.iter().copied())
         .collect::<Vec<_>>();
     names.sort_unstable();

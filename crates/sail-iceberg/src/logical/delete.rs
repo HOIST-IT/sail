@@ -1,7 +1,10 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use std::sync::Arc;
 
 use datafusion_common::Result;
 use datafusion_expr::{Extension, LogicalPlan, LogicalPlanBuilder, col, lit, when};
+use sail_common_datafusion::command::CommandOutput;
 use sail_common_datafusion::datasource::{
     DeleteInfo, MERGE_FILE_COLUMN, MERGE_ROW_INDEX_COLUMN, OPERATION_COLUMN, RowLevelCommand,
     RowLevelOperationType, RowLevelWriteMode,
@@ -33,7 +36,7 @@ pub(crate) fn expand_delete_node(info: DeleteInfo) -> Result<LogicalPlan> {
         merge_on_read.then_some(MERGE_ROW_INDEX_COLUMN),
     )?;
     // Prune whole files without filtering rows before assigning their positions.
-    let target_plan = super::row_level::select_copy_on_write_candidates(
+    let target_plan = super::row_level::select_candidate_files(
         target_plan,
         condition
             .as_ref()
@@ -130,6 +133,7 @@ pub(crate) fn expand_delete_node(info: DeleteInfo) -> Result<LogicalPlan> {
         condition,
         info.target,
     )
+    .with_output(CommandOutput::Empty)
     .with_expected_snapshot_id(Some(snapshot_id));
     Ok(LogicalPlan::Extension(Extension {
         node: Arc::new(node),

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use std::path::PathBuf;
 
 use prost_build::Config;
@@ -82,7 +84,11 @@ impl<'a> ProtoBuilder<'a> {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=build.rs");
     ProtoBuilder::new("plan", &["physical.proto"])
-        .boxed_fields(&[".sail.plan.ExtendedPhysicalPlanNode.NodeKind.delta_writer"])
+        .boxed_fields(&[
+            ".sail.plan.ExtendedPhysicalPlanNode.NodeKind.delta_writer",
+            ".sail.plan.ExtendedPhysicalPlanNode.NodeKind.file_write_commit",
+            ".sail.plan.ExtendedPhysicalPlanNode.NodeKind.staged_file_write_commit",
+        ])
         .build()?;
     ProtoBuilder::new("stream", &["common.proto"]).build()?;
     ProtoBuilder::new("task", &["common.proto"]).build()?;
@@ -90,7 +96,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_service()
         .build()?;
     ProtoBuilder::new("worker", &["service.proto"])
-        .skip_debug(&["sail.worker.RunTaskBatchRequest"])
+        .skip_debug(&["sail.worker.RunTaskBatchRequest", "sail.worker.JobSession"])
         .with_service()
         .build()?;
     Ok(())

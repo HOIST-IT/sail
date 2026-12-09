@@ -95,10 +95,7 @@ jobs:
         uses: pypa/hatch@install
 
       - name: Install protoc
-        id: protoc
-        uses: arduino/setup-protoc@v3
-        with:
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+        uses: $/.github/actions/setup-protoc
 
       - name: Patch package version
         shell: bash
@@ -111,6 +108,8 @@ jobs:
 
       - name: Build Wheels
         uses: PyO3/maturin-action@v1
+        with:
+          rust-toolchain: stable
         env:
           CARGO_INCREMENTAL: 0
           CARGO_PROFILE_DEV_DEBUG: 0

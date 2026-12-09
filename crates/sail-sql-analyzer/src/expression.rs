@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use std::iter::once;
 
 use sail_common::spec::{self};
@@ -249,6 +251,13 @@ pub fn from_ast_expression(expr: Expr) -> SqlResult<spec::Expr> {
     match expr {
         Expr::Atom(atom) => from_ast_atom_expression(atom),
         Expr::UnaryOperator(op, expr) => {
+            // Spark checks the range of a signed literal before applying any enclosing operators.
+            if matches!(op, UnaryOperator::Minus(_))
+                && let Expr::Atom(AtomExpr::NumberLiteral(mut number)) = *expr
+            {
+                number.value.insert(0, '-');
+                return from_ast_number_literal(number);
+            }
             Ok(spec::Expr::UnresolvedFunction(spec::UnresolvedFunction {
                 function_name: spec::ObjectName::bare(from_ast_unary_operator(op)?),
                 arguments: vec![from_ast_expression(*expr)?],
@@ -322,7 +331,7 @@ pub fn from_ast_expression(expr: Expr) -> SqlResult<spec::Expr> {
             Ok(spec::Expr::Cast {
                 expr: Box::new(expr),
                 cast_to_type: from_ast_data_type(data_type)?,
-                rename: false,
+                naming: spec::CastNaming::Cast,
                 is_try: false,
             })
         }
@@ -508,7 +517,7 @@ pub fn from_ast_expression(expr: Expr) -> SqlResult<spec::Expr> {
 }
 
 // FIXME: Move DEFAULT interpretation to plan resolution and keep it unresolved here.
-pub(crate) fn expr_with_default_column_values(expr: spec::Expr) -> spec::Expr {
+pub fn expr_with_default_column_values(expr: spec::Expr) -> spec::Expr {
     match expr {
         spec::Expr::UnresolvedAttribute {
             name,
@@ -563,12 +572,12 @@ pub(crate) fn expr_with_default_column_values(expr: spec::Expr) -> spec::Expr {
         spec::Expr::Cast {
             expr,
             cast_to_type,
-            rename,
+            naming,
             is_try,
         } => spec::Expr::Cast {
             expr: Box::new(expr_with_default_column_values(*expr)),
             cast_to_type,
-            rename,
+            naming,
             is_try,
         },
         spec::Expr::SortOrder(sort) => {
@@ -805,13 +814,13 @@ fn from_ast_atom_expression(atom: AtomExpr) -> SqlResult<spec::Expr> {
         AtomExpr::Cast(_, _, expr, _, data_type, _) => Ok(spec::Expr::Cast {
             expr: Box::new(from_ast_expression(*expr)?),
             cast_to_type: from_ast_data_type(data_type)?,
-            rename: true,
+            naming: spec::CastNaming::Cast,
             is_try: false,
         }),
         AtomExpr::TryCast(_, _, expr, _, data_type, _) => Ok(spec::Expr::Cast {
             expr: Box::new(from_ast_expression(*expr)?),
             cast_to_type: from_ast_data_type(data_type)?,
-            rename: true,
+            naming: spec::CastNaming::Cast,
             is_try: true,
         }),
         AtomExpr::Extract(_, _, ident, _, expr, _) => {
@@ -929,10 +938,16 @@ fn from_ast_atom_expression(atom: AtomExpr) -> SqlResult<spec::Expr> {
                 order_by: None,
             }))
         }
-        AtomExpr::CurrentTimestamp(_, _) => {
+        AtomExpr::CurrentTimestamp(_, args) => {
+            let arguments = args
+                .and_then(|(_, args, _)| args)
+                .into_iter()
+                .flat_map(|args| args.into_items())
+                .map(from_ast_expression)
+                .collect::<SqlResult<_>>()?;
             Ok(spec::Expr::UnresolvedFunction(spec::UnresolvedFunction {
                 function_name: spec::ObjectName::bare("current_timestamp"),
-                arguments: vec![],
+                arguments,
                 named_arguments: vec![],
                 is_distinct: false,
                 is_user_defined_function: false,
@@ -1061,10 +1076,15 @@ fn from_ast_atom_expression(atom: AtomExpr) -> SqlResult<spec::Expr> {
                 Ok(function)
             }
         }
-        AtomExpr::Wildcard(_) => Ok(spec::Expr::UnresolvedStar {
+        AtomExpr::Wildcard(_, except) => Ok(spec::Expr::UnresolvedStar {
             target: None,
             plan_id: None,
-            wildcard_options: Default::default(),
+            wildcard_options: spec::WildcardOptions {
+                except_columns: except.map(|(_, _, names, _)| {
+                    names.into_items().map(|name| name.value.into()).collect()
+                }),
+                ..Default::default()
+            },
         }),
         AtomExpr::StringLiteral(head, tail) => from_ast_string_literal(head, tail),
         AtomExpr::NumberLiteral(value) => from_ast_number_literal(value),

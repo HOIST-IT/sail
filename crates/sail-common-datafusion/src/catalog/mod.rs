@@ -1,13 +1,17 @@
+// SPDX-License-Identifier: Apache-2.0
+
 pub mod delta;
 pub mod display;
 pub mod iceberg;
 pub mod lakehouse;
 pub mod managed;
+mod replacement;
 mod status;
 
 use datafusion_common::Column;
 use datafusion_expr::expr;
 pub use lakehouse::*;
+pub use replacement::*;
 use serde::{Deserialize, Serialize};
 pub use status::*;
 
@@ -93,7 +97,9 @@ impl From<CatalogTableSort> for expr::Sort {
                 spans: Default::default(),
             }),
             asc: ascending,
-            nulls_first: false,
+            // A declared sort order has no explicit null ordering, so it follows the Spark
+            // default: nulls first for ascending order and nulls last for descending order.
+            nulls_first: ascending,
         }
     }
 }

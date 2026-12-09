@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use datafusion_expr::LogicalPlan;
 use sail_common::spec;
 
@@ -34,7 +36,7 @@ impl PlanResolver<'_> {
             .with_partition_by(partition_by)
             .with_cluster_by(cluster_by)
             .with_options(options)
-            .with_table_properties(table_properties);
+            .with_write_to_properties(table_properties);
 
         if let Some(provider) = provider {
             builder = builder.with_format(provider);

@@ -1,8 +1,10 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use std::sync::Arc;
 
 use datafusion::functions::expr_fn;
 use datafusion_expr::{Expr, ScalarUDF, expr};
-use sail_function::scalar::struct_function::StructFunction;
+use sail_function::scalar::r#struct::struct_from_fields::StructFromFields;
 
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{ScalarFunction, ScalarFunctionInput};
@@ -26,16 +28,34 @@ fn r#struct(input: ScalarFunctionInput) -> PlanResult<Expr> {
         })
         .collect::<PlanResult<_>>()?;
     Ok(Expr::ScalarFunction(expr::ScalarFunction {
-        func: Arc::new(ScalarUDF::from(StructFunction::new(field_names))),
+        func: Arc::new(ScalarUDF::from(StructFromFields::new(field_names))),
         args: input.arguments,
     }))
+}
+
+fn named_struct(input: ScalarFunctionInput) -> PlanResult<Expr> {
+    let (pairs, remainder) = input.arguments.as_chunks::<2>();
+    // DataFusion rejects empty field names. Spark accepts them, including duplicates.
+    if remainder.is_empty() && pairs.iter().any(|[name, _]| {
+        matches!(name, Expr::Literal(value, _) if value.try_as_str().flatten() == Some(""))
+    }) {
+        let names = pairs.iter().map(|[name, _]| match name {
+            Expr::Literal(value, _) => value.try_as_str().flatten().map(str::to_owned),
+            _ => None,
+        }).collect::<Option<Vec<_>>>();
+        if let Some(names) = names {
+            let values = pairs.iter().map(|[_, value]| value.clone()).collect();
+            return Ok(ScalarUDF::from(StructFromFields::new(names)).call(values));
+        }
+    }
+    Ok(expr_fn::named_struct(input.arguments))
 }
 
 pub(super) fn list_built_in_struct_functions() -> Vec<(&'static str, ScalarFunction)> {
     use crate::function::common::ScalarFunctionBuilder as F;
 
     vec![
-        ("named_struct", F::var_arg(expr_fn::named_struct)),
+        ("named_struct", F::custom(named_struct)),
         ("struct", F::custom(r#struct)),
     ]
 }

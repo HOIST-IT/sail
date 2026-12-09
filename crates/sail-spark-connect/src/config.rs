@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -8,7 +10,8 @@ use sail_python_udf::config::PySparkUdfConfig;
 
 use crate::error::{SparkError, SparkResult};
 use crate::spark::config::{
-    SPARK_CONFIG_V3_5, SPARK_CONFIG_V4_0, SPARK_CONFIG_V4_1, SPARK_CONFIG_V4_2, SparkConfigKey,
+    SPARK_CONFIG_V3_5, SPARK_CONFIG_V4_0, SPARK_CONFIG_V4_1, SPARK_CONFIG_V4_2, SPARK_CONFIG_V4_3,
+    SparkConfigKey,
 };
 use crate::spark::connect;
 
@@ -54,6 +57,7 @@ impl SparkRuntimeConfig {
                     (Some("4"), Some("0")) => &SPARK_CONFIG_V4_0,
                     (Some("4"), Some("1")) => &SPARK_CONFIG_V4_1,
                     (Some("4"), Some("2")) => &SPARK_CONFIG_V4_2,
+                    (Some("4"), Some("3")) => &SPARK_CONFIG_V4_3,
                     _ => {
                         return Err(SparkError::invalid(format!(
                             "unsupported PySpark version: {version}"
@@ -143,8 +147,6 @@ impl SparkRuntimeConfig {
     }
 
     pub(crate) fn set(&mut self, key: String, value: String) -> SparkResult<()> {
-        // TODO: Investigate how spark.wap.branch and spark.wap.id should reach
-        // Iceberg write planning for validation at the format boundary.
         self.validate_removed_key(key.as_str(), value.as_str())?;
         // Spark limits this setting to Int32; Sail accepts positive Int64 counts,
         // matching its partitioning hints. Plan conversion checks the usize limit.
@@ -159,6 +161,27 @@ impl SparkRuntimeConfig {
                     "spark.sql.shuffle.partitions must be positive",
                 ));
             }
+        }
+        // Spark rejects a value that is not an int instead of storing it, so a bad value
+        // cannot fail later queries. It checks that the value is positive only when it samples.
+        if key == SparkConfigKey::SPARK_SQL_EXECUTION_RANGE_EXCHANGE_SAMPLE_SIZE_PER_PARTITION
+            && value.trim().parse::<i32>().is_err()
+        {
+            return Err(SparkError::invalid(format!(
+                "[INVALID_CONF_VALUE.TYPE_MISMATCH] The value '{value}' in the config \"{key}\" \
+                is invalid. It should be a/an 'int' value. SQLSTATE: 22022"
+            )));
+        }
+        // Spark rejects a value that is not a boolean instead of storing it. The check belongs here
+        // rather than at the point of use, so that a rejected value leaves both the session
+        // configuration and the mirrored DataFusion Parquet option as they were.
+        if key == SparkConfigKey::SPARK_SQL_PARQUET_BINARY_AS_STRING
+            && value.trim().to_lowercase().parse::<bool>().is_err()
+        {
+            return Err(SparkError::invalid(format!(
+                "[INVALID_CONF_VALUE.TYPE_MISMATCH] The value '{value}' in the config \"{key}\" \
+                is invalid. It should be a/an 'boolean' value. SQLSTATE: 22022"
+            )));
         }
         self.config.insert(key, value);
         Ok(())
@@ -231,19 +254,25 @@ pub(crate) fn get_pyspark_version() -> SparkResult<String> {
 // We must use `get_option` when extracting values from `SparkRuntimeConfig`
 // since not all configuration keys are supported in all versions of Spark.
 
-/// The session configuration prefix of Iceberg snapshot summary properties, as in Iceberg's
-/// Spark runtime (`SparkSQLProperties.SNAPSHOT_PROPERTY_PREFIX`).
-const ICEBERG_SNAPSHOT_PROPERTY_PREFIX: &str = "spark.sql.iceberg.snapshot-property.";
-
-/// The Iceberg write options that a row-level command, which takes no write options, reads from
-/// `spark.sail.iceberg.<option>` in the session configuration.
-const ICEBERG_ROW_LEVEL_OPTIONS: [&str; 2] = ["expected-snapshot-id", "publish-empty-snapshot"];
-
 impl TryFrom<&SparkRuntimeConfig> for PlanConfig {
     type Error = SparkError;
 
     fn try_from(config: &SparkRuntimeConfig) -> SparkResult<Self> {
         let mut output = PlanConfig::new()?;
+        for key in [
+            SparkConfigKey::SPARK_DATABRICKS_DELTA_RETENTION_DURATION_CHECK_ENABLED,
+            SparkConfigKey::SPARK_DATABRICKS_DELTA_VACUUM_RETENTION_WINDOW_IGNORE_ENABLED,
+            SparkConfigKey::SPARK_DATABRICKS_DELTA_VACUUM_LOGGING_ENABLED,
+            SparkConfigKey::SPARK_DATABRICKS_DELTA_OPTIMIZE_MIN_FILE_SIZE,
+            SparkConfigKey::SPARK_DATABRICKS_DELTA_OPTIMIZE_MAX_FILE_SIZE,
+            SparkConfigKey::SPARK_DATABRICKS_DELTA_OPTIMIZE_MAX_DELETED_ROWS_RATIO,
+        ] {
+            if let Some(value) = config.get_option(key) {
+                output
+                    .lakehouse_options
+                    .push((key.to_string(), value.to_string()));
+            }
+        }
         if let Some(value) = config.get_option(SparkConfigKey::SPARK_SQL_REDACTION_OPTIONS_REGEX) {
             output.redaction_options_regex = value.to_string();
         }
@@ -265,6 +294,18 @@ impl TryFrom<&SparkRuntimeConfig> for PlanConfig {
             output.shuffle_partitions = usize::try_from(partitions).map_err(|_| {
                 SparkError::invalid("spark.sql.shuffle.partitions exceeds the platform limit")
             })?;
+        }
+
+        if let Some(value) = config.get_option(
+            SparkConfigKey::SPARK_SQL_EXECUTION_RANGE_EXCHANGE_SAMPLE_SIZE_PER_PARTITION,
+        ) {
+            // `set` rejects a value that is not an int, so this does not fail.
+            output.range_exchange_sample_size_per_partition =
+                value.trim().parse::<i32>().map_err(|_| {
+                    SparkError::internal(format!(
+                        "spark.sql.execution.rangeExchange.sampleSizePerPartition is not an int: {value}"
+                    ))
+                })?;
         }
 
         if let Some(value) = config
@@ -370,6 +411,27 @@ impl TryFrom<&SparkRuntimeConfig> for PlanConfig {
         }
 
         if let Some(value) = config
+            .get_option(SparkConfigKey::SPARK_SQL_GROUP_BY_ALIASES)
+            .map(|x| x.trim().to_lowercase().parse::<bool>())
+            .transpose()?
+        {
+            output.group_by_aliases = value;
+        }
+        if let Some(value) = config
+            .get_option(SparkConfigKey::SPARK_SQL_GROUP_BY_ORDINAL)
+            .map(|x| x.trim().to_lowercase().parse::<bool>())
+            .transpose()?
+        {
+            output.group_by_ordinal = value;
+        }
+        if let Some(value) = config
+            .get_option(SparkConfigKey::SPARK_SQL_ORDER_BY_ORDINAL)
+            .map(|x| x.trim().to_lowercase().parse::<bool>())
+            .transpose()?
+        {
+            output.order_by_ordinal = value;
+        }
+        if let Some(value) = config
             .get_option(SparkConfigKey::SPARK_SQL_CASE_SENSITIVE)
             .map(|x| x.trim().to_lowercase().parse::<bool>())
             .transpose()?
@@ -408,27 +470,6 @@ impl TryFrom<&SparkRuntimeConfig> for PlanConfig {
         {
             output.legacy_size_of_null = value;
         }
-
-        let mut iceberg_snapshot_properties = config
-            .get_all(Some(ICEBERG_SNAPSHOT_PROPERTY_PREFIX))?
-            .into_iter()
-            .filter_map(|ConfigKeyValue { key, value }| {
-                let key = key
-                    .strip_prefix(ICEBERG_SNAPSHOT_PROPERTY_PREFIX)?
-                    .to_string();
-                Some((key, value?))
-            })
-            .collect::<Vec<_>>();
-        iceberg_snapshot_properties.sort();
-        output.iceberg_snapshot_properties = iceberg_snapshot_properties;
-        // An empty value counts as unset, as `spark.conf.set(key, "")` is a common way to clear it.
-        output.iceberg_row_level_options = ICEBERG_ROW_LEVEL_OPTIONS
-            .into_iter()
-            .filter_map(|option| {
-                let value = config.get_option(&format!("spark.sail.iceberg.{option}"))?;
-                (!value.trim().is_empty()).then(|| (option.to_string(), value.to_string()))
-            })
-            .collect();
 
         output.pyspark_udf_config = Arc::new(PySparkUdfConfig::try_from(config)?);
 

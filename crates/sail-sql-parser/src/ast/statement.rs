@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use chumsky::Parser;
 use chumsky::extra::ParserExtra;
 use chumsky::input::{Input, ValueInput};
@@ -17,16 +19,17 @@ use crate::ast::keywords::{
     Add, After, All, Alter, Always, Analyze, And, As, Buckets, By, Cache, Call, Cascade, Catalog,
     Catalogs, Change, Check, Clear, Cluster, Clustered, Codegen, Collection, Column, Columns,
     Comment, Compute, Constraint, Cost, Create, Data, Database, Databases, Dbproperties, Default,
-    Defined, Delete, Delimited, Desc, Describe, Directory, Distributed, Drop, Escaped, Evolution,
-    Exists, Explain, Extended, External, Fields, Fileformat, First, For, Format, Formatted, From,
-    Function, Functions, Generated, Global, Identity, If, In, Increment, Inpath, Inputformat,
-    Insert, Interval, Into, Is, Items, Keys, Lazy, Like, Lines, Load, Local, Location, Map,
-    Matched, Merge, Name, Namespace, Namespaces, Noscan, Not, Null, On, Options, Or, Outputformat,
-    Overwrite, Partition, Partitioned, Partitions, Properties, Purge, Recover, Refresh, Rename,
-    Replace, Reset, Restrict, Row, Schema, Schemas, Serde, Serdeproperties, Set, Show, Sorted,
-    Source, Start, Statistics, Stored, System, Table, Tables, Target, Tblproperties, Temp,
-    Temporary, Terminated, Then, Time, To, Type, Uncache, Unset, Update, Use, User, Using, Values,
-    Verbose, View, Views, When, With, Zone,
+    Defined, Delete, Delimited, Desc, Describe, Detail, Directory, Distributed, Drop, Dry, Escaped,
+    Evolution, Exists, Explain, Extended, External, Fields, Fileformat, First, For, Format,
+    Formatted, From, Full, Function, Functions, Generated, Global, History, Hours, Identity, If,
+    In, Increment, Inpath, Inputformat, Insert, Interval, Into, Is, Items, Keys, Lazy, Like, Limit,
+    Lines, Lite, Load, Local, Location, Map, Matched, Merge, Name, Namespace, Namespaces, Noscan,
+    Not, Null, On, Optimize, Options, Or, Outputformat, Overwrite, Partition, Partitioned,
+    Partitions, Properties, Purge, Recover, Refresh, Rename, Replace, Reset, Restrict, Retain, Row,
+    Run, Schema, Schemas, Serde, Serdeproperties, Set, Shallow, Show, Sorted, Source, Start,
+    Statistics, Stored, System, Table, Tables, Target, Tblproperties, Temp, Temporary, Terminated,
+    Then, Time, To, Truncate, Type, Uncache, Unset, Update, Use, User, Using, Vacuum, Values,
+    Verbose, View, Views, When, With, Zone, Zorder,
 };
 use crate::ast::literal::{IntegerLiteral, NumberLiteral, StringLiteral};
 use crate::ast::operator::{
@@ -66,20 +69,39 @@ pub enum Statement {
         #[parser(function = |(_, _, e, _), o| compose(e, o))]
         arguments: FunctionArgumentList,
     },
+    Optimize {
+        optimize: Optimize,
+        target: Either<StringLiteral, ObjectName>,
+        full: Option<Full>,
+        #[parser(function = |(_, _, e, _), o| compose(e, o))]
+        predicate: Option<WhereClause>,
+        zorder: Option<ZOrderClause>,
+    },
+    Vacuum {
+        vacuum: Vacuum,
+        target: Either<StringLiteral, ObjectName>,
+        clauses: Vec<VacuumClause>,
+    },
     SetCatalog {
         set: Set,
         catalog: Catalog,
         name: Either<Ident, StringLiteral>,
+    },
+    // `USE CATALOG` and `USE DATABASE` come before `USE`, which reads a name that is one of
+    // these keywords as the name of a database.
+    UseCatalog {
+        r#use: Use,
+        catalog: Catalog,
+        name: Ident,
     },
     UseDatabase {
         r#use: Use,
         database: DatabaseKeyword,
         name: ObjectName,
     },
-    UseCatalog {
+    Use {
         r#use: Use,
-        catalog: Catalog,
-        name: Ident,
+        name: ObjectName,
     },
     CreateDatabase {
         create: Create,
@@ -123,6 +145,7 @@ pub enum Statement {
         #[parser(function = |(_, _, e, d), o| compose((e, d), o))]
         columns: Option<ColumnDefinitionList>,
         like: Option<(Like, ObjectName)>,
+        clone: Option<(Shallow, crate::ast::keywords::Clone, ObjectName)>,
         using: Option<(Using, Ident)>,
         #[parser(function = |(_, q, e, d), o| compose((e, q, d), o))]
         clauses: Vec<CreateTableClause>,
@@ -134,6 +157,7 @@ pub enum Statement {
         external: Option<External>,
         table: Table,
         name: ObjectName,
+        clone: Option<(Shallow, crate::ast::keywords::Clone, ObjectName)>,
         #[parser(function = |(_, _, e, d), o| compose((e, d), o))]
         columns: Option<ColumnDefinitionList>,
         using: Option<(Using, Ident)>,
@@ -160,6 +184,11 @@ pub enum Statement {
         if_exists: Option<(If, Exists)>,
         name: ObjectName,
         purge: Option<Purge>,
+    },
+    TruncateTable {
+        truncate: Truncate,
+        table: Table,
+        name: ObjectName,
     },
     ShowTableProperties {
         show: Show,
@@ -873,6 +902,7 @@ pub enum AlterTableOperation {
         action: SnapshotReferenceCreateAction,
         kind: SnapshotReferenceKind,
         if_not_exists: Option<(If, Not, Exists)>,
+        #[parser(function = |_, o| NumberLiteral::parser((), o).not().ignore_then(Ident::parser((), o)))]
         name: Ident,
         version: Option<(
             As,
@@ -892,6 +922,7 @@ pub enum AlterTableOperation {
         drop: Drop,
         kind: SnapshotReferenceKind,
         if_exists: Option<(If, Exists)>,
+        #[parser(function = |_, o| NumberLiteral::parser((), o).not().ignore_then(Ident::parser((), o)))]
         name: Ident,
     },
     SetIdentifierFields {
@@ -1292,6 +1323,15 @@ pub enum AnalyzeTableModifier {
 #[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
 #[parser(dependency = "(Query, Expr)")]
 pub enum DescribeItem {
+    DeltaDetail {
+        detail: Detail,
+        target: Either<StringLiteral, ObjectName>,
+    },
+    DeltaHistory {
+        history: History,
+        target: Either<StringLiteral, ObjectName>,
+        limit: Option<(Limit, IntegerLiteral)>,
+    },
     Function {
         function: Function,
         extended: Option<Extended>,
@@ -1364,4 +1404,27 @@ pub enum DescribeFunctionName {
 pub enum CommentValue {
     NotNull(StringLiteral),
     Null(Null),
+}
+
+#[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
+pub enum VacuumClause {
+    // TODO: Parse USING INVENTORY table/subquery inputs and pass them to VACUUM planning.
+    Retain(Retain, NumberLiteral, Hours),
+    DryRun(Dry, Run),
+    Mode(Either<Full, Lite>),
+}
+
+#[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
+pub struct ZOrderClause {
+    pub zorder: Zorder,
+    pub by: By,
+    #[expect(clippy::type_complexity)]
+    pub columns: Either<
+        (
+            LeftParenthesis,
+            Sequence<ObjectName, Comma>,
+            RightParenthesis,
+        ),
+        Sequence<ObjectName, Comma>,
+    >,
 }

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -50,7 +52,7 @@ pub(crate) async fn metadata_relation_provider(
     let snapshot = if relation_type == IcebergMetadataRelationType::Entries
         && (temporal || table.metadata().current_snapshot().is_some())
     {
-        SnapshotScope::Id(table.scan_state(options)?.1.snapshot_id())
+        SnapshotScope::Snapshot(table.scan_state(options)?.1.snapshot_id())
     } else {
         SnapshotScope::Current
     };
@@ -97,7 +99,7 @@ impl TableProvider for IcebergMetadataRelationProvider {
     async fn scan(
         &self,
         session: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -139,7 +141,7 @@ impl TableProvider for IcebergMetadataRelationProvider {
                 relation: self.relation_type,
                 source,
                 projection: projection
-                    .cloned()
+                    .map(<[usize]>::to_vec)
                     .unwrap_or_else(|| (0..self.schema.fields().len()).collect()),
                 limit,
             },

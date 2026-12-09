@@ -1,14 +1,4 @@
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// SPDX-License-Identifier: Apache-2.0
 
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -199,6 +189,7 @@ impl ScanByAddsStreamState {
             .ensure_data_read_supported()
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
         let session_state = SessionStateBuilder::new()
+            .with_session_id(self.context.session_id())
             .with_config(self.context.session_config().clone())
             .with_runtime_env(self.context.runtime_env().clone())
             .build();
@@ -643,6 +634,7 @@ pub struct DeltaScanByAddsExec {
     statistics: Statistics,
     scan_metrics: ScanMetrics,
     cache: Arc<PlanProperties>,
+    preserve_file_groups: bool,
 }
 
 impl DeltaScanByAddsExec {
@@ -680,7 +672,17 @@ impl DeltaScanByAddsExec {
             statistics,
             scan_metrics: Arc::new(Mutex::new(Vec::new())),
             cache,
+            preserve_file_groups: false,
         }
+    }
+
+    pub fn preserve_file_groups(mut self) -> Self {
+        self.preserve_file_groups = true;
+        self
+    }
+
+    pub fn preserves_file_groups(&self) -> bool {
+        self.preserve_file_groups
     }
 
     pub fn with_output_statistics(mut self, output_statistics: Option<Statistics>) -> Self {
@@ -807,6 +809,10 @@ impl DeltaScanByAddsExec {
 
 #[async_trait]
 impl ExecutionPlan for DeltaScanByAddsExec {
+    fn benefits_from_input_partitioning(&self) -> Vec<bool> {
+        vec![!self.preserve_file_groups]
+    }
+
     fn name(&self) -> &'static str {
         "DeltaScanByAddsExec"
     }

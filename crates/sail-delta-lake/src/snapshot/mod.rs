@@ -1,20 +1,8 @@
-// https://github.com/delta-io/delta-rs/blob/5575ad16bf641420404611d65f4ad7626e9acb16/LICENSE.txt
-//
-// Copyright (2020) QP Hou and a number of other contributors.
-// Portions Copyright (2025) LakeSail, Inc.
-// Modified in 2025 by LakeSail, Inc.
-//
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileAttributionText: License: https://github.com/delta-io/delta-rs/blob/5575ad16bf641420404611d65f4ad7626e9acb16/LICENSE.txt
+// SPDX-FileCopyrightText: Copyright (2020) QP Hou and a number of other contributors.
+// SPDX-FileCopyrightText: Portions Copyright (2025) LakeSail, Inc.
+// SPDX-FileContributor: Modified by LakeSail, Inc. in 2025
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -33,7 +21,7 @@ use serde_json::Value;
 use url::Url;
 
 use crate::checkpoint::{
-    ReplayedTableState, latest_replayable_version, load_replayed_table_header,
+    HeaderLoadMode, ReplayedTableState, latest_replayable_version, load_replayed_table_header,
     load_replayed_table_state,
 };
 use crate::delta_log::LogStore;
@@ -161,6 +149,40 @@ impl DeltaSnapshot {
         version: Option<i64>,
         replay_hint: Option<&ReplayedTableHeader>,
     ) -> DeltaResult<Self> {
+        let header_mode = if config.require_transactions {
+            HeaderLoadMode::AuthoritativeLogOnly
+        } else {
+            HeaderLoadMode::AllowChecksumFastPath
+        };
+        Self::try_new_with_header_mode(log_store, config, version, replay_hint, header_mode).await
+    }
+
+    /// Loads a snapshot without consulting `.crc` checksum fast paths.
+    /// When `config.require_files == false`, validates the authoritative log segment and
+    /// replays only header actions (protocol, metadata, transactions, domain metadata, timestamps).
+    /// When `config.require_files == true`, performs full state replay.
+    pub(crate) async fn try_new_authoritative(
+        log_store: &dyn LogStore,
+        config: DeltaSnapshotConfig,
+        version: Option<i64>,
+    ) -> DeltaResult<Self> {
+        Self::try_new_with_header_mode(
+            log_store,
+            config,
+            version,
+            None,
+            HeaderLoadMode::AuthoritativeLogOnly,
+        )
+        .await
+    }
+
+    async fn try_new_with_header_mode(
+        log_store: &dyn LogStore,
+        config: DeltaSnapshotConfig,
+        version: Option<i64>,
+        replay_hint: Option<&ReplayedTableHeader>,
+        header_mode: HeaderLoadMode,
+    ) -> DeltaResult<Self> {
         let target_version = match version {
             Some(v) => v,
             None => {
@@ -190,6 +212,7 @@ impl DeltaSnapshot {
                 log_store,
                 replay_hint,
                 config.catalog_managed_commits.as_ref(),
+                header_mode,
             )
             .await
             {
@@ -197,6 +220,9 @@ impl DeltaSnapshot {
                     return Self::from_replayed_header(log_store, config, replayed);
                 }
                 Ok(None) => {}
+                Err(err) if header_mode == HeaderLoadMode::AuthoritativeLogOnly => {
+                    return Err(err);
+                }
                 Err(err) => {
                     debug!(
                         "Failed to load table header fast-path for version {}: {}; falling back to full replay",
@@ -213,6 +239,18 @@ impl DeltaSnapshot {
         )
         .await?;
         Self::from_replayed_state(log_store, config, replayed)
+    }
+
+    fn replayed_schema(metadata: &Metadata) -> DeltaResult<(ArrowSchemaRef, TableProperties)> {
+        let properties = TableProperties::from(metadata.configuration().iter());
+        let schema = metadata.parse_schema()?;
+        if matches!(
+            properties.column_mapping_mode,
+            Some(ColumnMappingMode::Name | ColumnMappingMode::Id)
+        ) {
+            crate::schema::mapping::validate_mapped_schema(&schema)?;
+        }
+        Ok((Arc::new(ArrowSchema::try_from(&schema)?), properties))
     }
 
     fn from_replayed_state(
@@ -239,8 +277,7 @@ impl DeltaSnapshot {
         config: DeltaSnapshotConfig,
         replayed: ReplayedTableHeader,
     ) -> DeltaResult<Self> {
-        let arrow_schema = Arc::new(replayed.metadata.parse_schema_arrow()?);
-        let table_properties = TableProperties::from(replayed.metadata.configuration().iter());
+        let (arrow_schema, table_properties) = Self::replayed_schema(&replayed.metadata)?;
 
         Ok(Self {
             version: replayed.version,
@@ -272,8 +309,7 @@ impl DeltaSnapshot {
         domain_metadata: Vec<DomainMetadata>,
         commit_timestamps: BTreeMap<i64, i64>,
     ) -> DeltaResult<Self> {
-        let arrow_schema = Arc::new(metadata.parse_schema_arrow()?);
-        let table_properties = TableProperties::from(metadata.configuration().iter());
+        let (arrow_schema, table_properties) = Self::replayed_schema(&metadata)?;
 
         Ok(Self {
             version,
@@ -743,10 +779,20 @@ impl DeltaSnapshot {
     }
 
     pub fn transaction_version(&self, app_id: impl ToString) -> DeltaResult<Option<i64>> {
-        Ok(self
-            .app_txns
-            .get(&app_id.to_string())
-            .map(|txn| txn.version))
+        let Some(txn) = self.app_txns.get(&app_id.to_string()) else {
+            return Ok(None);
+        };
+        if let Some(duration) = self.table_properties().set_transaction_retention_duration {
+            let cutoff = crate::checkpoint::retention_cutoff_timestamp(
+                Utc::now().timestamp_millis(),
+                duration,
+                "delta.setTransactionRetentionDuration",
+            )?;
+            if txn.last_updated.is_none_or(|updated| updated <= cutoff) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(txn.version))
     }
 
     // ── Capability token verification ─────────────────────────────────────────
@@ -1938,5 +1984,97 @@ mod tests {
 
         let checksum = snapshot.build_version_checksum(None, None).unwrap();
         assert_eq!(checksum.map(|checksum| checksum.protocol), Some(protocol));
+    }
+
+    #[tokio::test]
+    #[expect(clippy::unwrap_used)]
+    async fn try_new_authoritative_ignores_stray_crc_and_reads_v0_checkpoint() {
+        use object_store::ObjectStoreExt;
+        use object_store::path::Path;
+        use uuid::Uuid;
+
+        use crate::spec::Action;
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let log_store = default_logstore(
+            store.clone(),
+            store.clone(),
+            &Url::parse("memory:///").unwrap(),
+            &StorageConfig,
+        );
+        let protocol = Protocol::new(1, 4, None, None);
+        let metadata = test_metadata([]);
+        let commit_bytes = format!(
+            "{}
+{}
+",
+            serde_json::to_string(&Action::Protocol(protocol.clone())).unwrap(),
+            serde_json::to_string(&Action::Metadata(metadata.clone())).unwrap(),
+        );
+        let commit_path = Path::from("_delta_log/00000000000000000000.json");
+        let crc_path = Path::from("_delta_log/00000000000000000000.crc");
+        store
+            .put(&commit_path, commit_bytes.clone().into())
+            .await
+            .unwrap();
+        let initial = test_snapshot(protocol.clone(), metadata.clone(), Vec::new());
+        let crc = initial.build_version_checksum(None, None).unwrap().unwrap();
+        store
+            .put(&crc_path, serde_json::to_vec(&crc).unwrap().into())
+            .await
+            .unwrap();
+
+        // Delete 0000.json while leaving 0000.crc behind.
+        store.delete(&commit_path).await.unwrap();
+
+        let header_cfg = DeltaSnapshotConfig {
+            require_files: false,
+            require_transactions: false,
+            ..Default::default()
+        };
+        // Non-authoritative try_new still takes the .crc fast path.
+        let fast = DeltaSnapshot::try_new(log_store.as_ref(), header_cfg.clone(), Some(0), None)
+            .await
+            .unwrap();
+        assert_eq!(fast.version(), 0);
+        // Authoritative reload must reject stray 0000.crc for both Some(0) and None.
+        assert!(
+            DeltaSnapshot::try_new_authoritative(log_store.as_ref(), header_cfg.clone(), Some(0))
+                .await
+                .is_err()
+        );
+        assert!(
+            DeltaSnapshot::try_new_authoritative(log_store.as_ref(), header_cfg.clone(), None)
+                .await
+                .is_err()
+        );
+
+        // Recreate 0000.json, materialize 0000.checkpoint.parquet, then delete 0000.json
+        // and poison 0000.crc with stale metadata to verify the checkpoint is authoritative.
+        store.put(&commit_path, commit_bytes.into()).await.unwrap();
+        crate::checkpoint::create_checkpoint_for(0, log_store.as_ref(), Uuid::new_v4())
+            .await
+            .unwrap();
+        store.delete(&commit_path).await.unwrap();
+        let stale_metadata = metadata
+            .clone()
+            .with_description(Some("stale crc metadata".to_string()));
+        let stale_snapshot = test_snapshot(protocol.clone(), stale_metadata, Vec::new());
+        let stale_crc = stale_snapshot
+            .build_version_checksum(None, None)
+            .unwrap()
+            .unwrap();
+        store
+            .put(&crc_path, serde_json::to_vec(&stale_crc).unwrap().into())
+            .await
+            .unwrap();
+
+        let authoritative =
+            DeltaSnapshot::try_new_authoritative(log_store.as_ref(), header_cfg, Some(0))
+                .await
+                .unwrap();
+        assert_eq!(authoritative.version(), 0);
+        assert_eq!(authoritative.protocol(), &protocol);
+        assert_eq!(authoritative.metadata(), &metadata);
     }
 }

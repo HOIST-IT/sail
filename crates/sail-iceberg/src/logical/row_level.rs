@@ -1,17 +1,19 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use std::sync::Arc;
 
-use datafusion::functions_aggregate::min_max::max_udaf;
-use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{DFSchemaRef, Result, plan_err};
 use datafusion_expr::expr::{WindowFunction, WindowFunctionParams};
 use datafusion_expr::{
-    Expr, LogicalPlan, LogicalPlanBuilder, WindowFrame, WindowFrameBound, WindowFrameUnits,
-    WindowFunctionDefinition, col, lit,
+    AggregateUDF, Expr, LogicalPlan, LogicalPlanBuilder, WindowFrame, WindowFrameBound,
+    WindowFrameUnits, WindowFunctionDefinition, col, lit,
 };
 use sail_common_datafusion::datasource::{
     MERGE_FILE_COLUMN, MERGE_ROW_INDEX_COLUMN, MERGE_SOURCE_METRIC_COLUMN, OPERATION_COLUMN,
     RowLevelCommand, RowLevelOperationType, RowLevelWriteMode,
 };
+use sail_common_datafusion::min_max::min_max_agg::Max;
 
 use crate::datasource::scan::IcebergScan;
 use crate::logical::IcebergTableSource;
@@ -34,7 +36,7 @@ impl IcebergRowLevelOptions {
     pub(crate) fn mode(&self, command: RowLevelCommand) -> Result<RowLevelWriteMode> {
         crate::properties::validate_write_properties(&self.properties)?;
         let isolation_property = match command {
-            RowLevelCommand::Delete => "write.delete.isolation-level",
+            RowLevelCommand::Truncate | RowLevelCommand::Delete => "write.delete.isolation-level",
             RowLevelCommand::Update => "write.update.isolation-level",
             RowLevelCommand::Merge => "write.merge.isolation-level",
         };
@@ -49,7 +51,7 @@ impl IcebergRowLevelOptions {
         // FIXME: Validate conflicting files and predicates for the selected isolation
         // level. Until then, the expected-snapshot requirement rejects every advance.
         let property = match command {
-            RowLevelCommand::Delete => "write.delete.mode",
+            RowLevelCommand::Truncate | RowLevelCommand::Delete => "write.delete.mode",
             RowLevelCommand::Update => "write.update.mode",
             RowLevelCommand::Merge => "write.merge.mode",
         };
@@ -124,26 +126,15 @@ pub(crate) fn target_scan(plan: &LogicalPlan) -> Result<Arc<IcebergScan>> {
     })
 }
 
-pub(crate) fn select_copy_on_write_candidates(
-    plan: LogicalPlan,
-    predicate: Expr,
-) -> Result<LogicalPlan> {
-    plan.transform_up(|plan| {
-        if let LogicalPlan::TableScan(mut scan) = plan {
-            if let Some(source) = scan.source.downcast_ref::<IcebergTableSource>() {
-                let read_scan = source
-                    .scan()
-                    .as_ref()
-                    .clone()
-                    .select_copy_on_write_candidates(predicate.clone());
-                scan.source = Arc::new(IcebergTableSource::new(Arc::new(read_scan)));
-                return Ok(Transformed::yes(LogicalPlan::TableScan(scan)));
-            }
-            return Ok(Transformed::no(LogicalPlan::TableScan(scan)));
-        }
-        Ok(Transformed::no(plan))
+pub(crate) fn select_candidate_files(plan: LogicalPlan, predicate: Expr) -> Result<LogicalPlan> {
+    sail_logical_plan::row_level::map_target_table_source(plan, |source: &IcebergTableSource| {
+        let scan = source
+            .scan()
+            .as_ref()
+            .clone()
+            .select_candidate_files(predicate.clone());
+        Arc::new(IcebergTableSource::new(Arc::new(scan)))
     })
-    .map(|transformed| transformed.data)
 }
 
 /// Retain every row of a touched file, including delete intents, and new inserts.
@@ -157,7 +148,7 @@ pub(crate) fn select_copy_on_write_rows(plan: LogicalPlan) -> Result<LogicalPlan
         .map(Expr::Column)
         .collect::<Vec<_>>();
     let touched = Expr::WindowFunction(Box::new(WindowFunction {
-        fun: WindowFunctionDefinition::AggregateUDF(max_udaf()),
+        fun: WindowFunctionDefinition::AggregateUDF(Arc::new(AggregateUDF::from(Max::new()))),
         params: WindowFunctionParams {
             args: vec![col(OPERATION_COLUMN)],
             partition_by: vec![col(MERGE_FILE_COLUMN)],

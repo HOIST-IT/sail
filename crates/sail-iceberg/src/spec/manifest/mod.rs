@@ -1,21 +1,7 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
-
-// [CREDIT]: https://raw.githubusercontent.com/apache/iceberg-rust/dc349284a4204c1a56af47fb3177ace6f9e899a0/crates/iceberg/src/spec/manifest/mod.rs
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileNotice: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements. See the NOTICE file distributed with this work for additional information regarding copyright ownership.
+// SPDX-FileComment: Credit: https://github.com/apache/iceberg-rust/blob/dc349284a4204c1a56af47fb3177ace6f9e899a0/crates/iceberg/src/spec/manifest/mod.rs
+// SPDX-FileAttributionText: Notice: https://github.com/apache/iceberg-rust/blob/dc349284a4204c1a56af47fb3177ace6f9e899a0/NOTICE
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -34,10 +20,12 @@ mod schema;
 mod writer;
 
 // Provide data file avro helpers API surface
+pub(crate) use _serde::deserialize_optional_vec;
 use apache_avro::to_value;
 pub use data_file::*;
 pub use entry::*;
 pub use metadata::*;
+pub(crate) use schema::partition_stats_schemas;
 pub use writer::*;
 
 use crate::spec::Schema as IcebergSchema;
@@ -91,6 +79,14 @@ fn parse_avro_object_header(bytes: &[u8]) -> Result<AvroObjectHeader, String> {
 }
 
 fn replace_avro_schema_header_bytes(bytes: &[u8], schema: Vec<u8>) -> Result<Vec<u8>, String> {
+    replace_avro_schema_header_bytes_with_limit(bytes, schema, usize::MAX)
+}
+
+fn replace_avro_schema_header_bytes_with_limit(
+    bytes: &[u8],
+    schema: Vec<u8>,
+    limit: usize,
+) -> Result<Vec<u8>, String> {
     let AvroObjectHeader {
         mut metadata,
         marker,
@@ -102,15 +98,20 @@ fn replace_avro_schema_header_bytes(bytes: &[u8], schema: Vec<u8>) -> Result<Vec
         .map(|(key, value)| (key, AvroValue::Bytes(value)))
         .collect::<HashMap<_, _>>();
     let metadata_schema = AvroSchema::map(AvroSchema::Bytes).build();
-    let encoded_metadata = GenericDatumWriter::builder(&metadata_schema)
+    let mut encoded_metadata = crate::spec::avro_utils::LimitedWriter::new(Vec::new(), limit);
+    GenericDatumWriter::builder(&metadata_schema)
         .build()
-        .and_then(|writer| writer.write_value_to_vec(AvroValue::Map(metadata)))
+        .and_then(|writer| writer.write_value(&mut encoded_metadata, AvroValue::Map(metadata)))
         .map_err(|error| format!("Avro header serialization error: {error}"))?;
-
-    let mut output = Vec::with_capacity(
-        AVRO_OBJECT_HEADER.len() + encoded_metadata.len() + marker.len() + bytes.len()
-            - payload_offset,
-    );
+    let encoded_metadata = encoded_metadata.into_inner();
+    let length = AVRO_OBJECT_HEADER
+        .len()
+        .checked_add(encoded_metadata.len())
+        .and_then(|n| n.checked_add(marker.len()))
+        .and_then(|n| n.checked_add(bytes.len() - payload_offset))
+        .filter(|n| *n <= limit)
+        .ok_or_else(|| "Manifest output byte limit exceeded".to_string())?;
+    let mut output = Vec::with_capacity(length);
     output.extend_from_slice(AVRO_OBJECT_HEADER);
     output.extend_from_slice(&encoded_metadata);
     output.extend_from_slice(&marker);
@@ -118,13 +119,45 @@ fn replace_avro_schema_header_bytes(bytes: &[u8], schema: Vec<u8>) -> Result<Vec
     Ok(output)
 }
 
-pub(super) fn replace_avro_schema_header(
+pub(crate) fn replace_avro_schema_header(
     bytes: &[u8],
     schema: &AvroSchema,
+    partition_type: &StructType,
 ) -> Result<Vec<u8>, String> {
-    let schema = serde_json::to_vec(schema)
+    replace_avro_schema_header_with_limit(bytes, schema, partition_type, usize::MAX)
+}
+
+pub(crate) fn replace_avro_schema_header_with_limit(
+    bytes: &[u8],
+    schema: &AvroSchema,
+    partition_type: &StructType,
+    limit: usize,
+) -> Result<Vec<u8>, String> {
+    let mut schema = serde_json::to_value(schema)
         .map_err(|error| format!("Avro schema serialization error: {error}"))?;
-    replace_avro_schema_header_bytes(bytes, schema)
+    // Typed Avro timestamp schemas discard Iceberg's adjust-to-utc property.
+    // Add it only at the final JSON boundary, preserving the encoding adapters.
+    for field in partition_type.fields() {
+        let adjust_to_utc = match field.field_type.as_ref() {
+            Type::Primitive(PrimitiveType::Timestamp | PrimitiveType::TimestampNs) => false,
+            Type::Primitive(PrimitiveType::Timestamptz | PrimitiveType::TimestamptzNs) => true,
+            _ => continue,
+        };
+        let object = find_avro_field_type(&mut schema, field.id)
+            .and_then(non_null_avro_schema)
+            .and_then(JsonValue::as_object_mut)
+            .ok_or_else(|| {
+                format!(
+                    "Missing Avro timestamp schema for partition field {}",
+                    field.id
+                )
+            })?;
+        object.insert("adjust-to-utc".into(), JsonValue::Bool(adjust_to_utc));
+    }
+    let mut encoded_schema = crate::spec::avro_utils::LimitedWriter::new(Vec::new(), limit);
+    serde_json::to_writer(&mut encoded_schema, &schema)
+        .map_err(|error| format!("Avro schema serialization error: {error}"))?;
+    replace_avro_schema_header_bytes_with_limit(bytes, encoded_schema.into_inner(), limit)
 }
 
 fn find_avro_field_type(schema: &mut JsonValue, field_id: i32) -> Option<&mut JsonValue> {
@@ -163,10 +196,9 @@ fn non_null_avro_schema(schema: &mut JsonValue) -> Option<&mut JsonValue> {
     }
 }
 
-fn partition_avro_fields(schema: &mut JsonValue) -> Result<&mut Vec<JsonValue>, String> {
-    let partition_schema = find_avro_field_type(schema, 102).ok_or_else(|| {
-        "Avro schema is missing the data file partition field (id 102)".to_string()
-    })?;
+fn partition_avro_fields(schema: &mut JsonValue, id: i32) -> Result<&mut Vec<JsonValue>, String> {
+    let partition_schema = find_avro_field_type(schema, id)
+        .ok_or_else(|| format!("Avro schema is missing the partition field (id {id})"))?;
     non_null_avro_schema(partition_schema)
         .and_then(JsonValue::as_object_mut)
         .and_then(|record| record.get_mut("fields"))
@@ -244,12 +276,45 @@ fn expand_partition_fixed_references(partition_fields: &mut [JsonValue]) -> Resu
     Ok(())
 }
 
+/// Iceberg's generic partition writer encodes fixed ByteBuffers using writeBytes,
+/// while UUIDs use writeFixed. Preserve the published header when adapting the reader.
+pub(crate) fn stats_avro_physical_header(bytes: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    let header = parse_avro_object_header(bytes)?;
+    let raw = header
+        .metadata
+        .get("avro.schema")
+        .ok_or("Missing Avro schema")?;
+    let mut schema: JsonValue = serde_json::from_slice(raw).map_err(|e| e.to_string())?;
+    let fields = partition_avro_fields(&mut schema, 1)?;
+    expand_partition_fixed_references(fields)?;
+    let mut changed = false;
+    for field in fields {
+        if let Some(ty) = field.get_mut("type").and_then(non_null_avro_schema)
+            && ty["type"] == "fixed"
+        {
+            if ty["logicalType"] == "uuid" {
+                if let Some(object) = ty.as_object_mut() {
+                    object.remove("logicalType");
+                }
+            } else if ty["logicalType"].is_null() {
+                *ty = JsonValue::String("bytes".into());
+            }
+            changed = true;
+        }
+    }
+    if !changed {
+        return Ok(None);
+    }
+    let schema = serde_json::to_vec(&schema).map_err(|e| e.to_string())?;
+    replace_avro_schema_header_bytes(bytes, schema).map(Some)
+}
+
 fn rewrite_partition_schema(
     schema: &mut JsonValue,
     partition_type: &StructType,
     iceberg_codec: bool,
 ) -> Result<(), String> {
-    let partition_fields = partition_avro_fields(schema)?;
+    let partition_fields = partition_avro_fields(schema, 102)?;
     if iceberg_codec {
         let required_rewrites = partition_type
             .fields()
@@ -323,16 +388,23 @@ fn partition_avro_header(
     replace_avro_schema_header_bytes(bytes, schema)
 }
 
-fn decode_avro_values<T, F>(bytes: &[u8], decode: &F) -> Result<Vec<T>, String>
+fn decode_avro_values<T, F>(bytes: &[u8], max_entries: usize, decode: &F) -> Result<Vec<T>, String>
 where
-    F: Fn(AvroValue) -> Result<T, String>,
+    F: FnMut(AvroValue) -> Result<T, String> + Clone,
 {
+    // A codec retry starts with fresh caller state (e.g. row IDs and byte budgets).
+    let mut decode = decode.clone();
     AvroReader::new(bytes)
         .map_err(|error| format!("Avro reader error: {error}"))?
-        .map(|value| {
+        .enumerate()
+        .map(|(index, value)| {
+            // Each codec attempt has its own counter; fallback must not charge entries twice.
+            if index >= max_entries {
+                return Err(format!("Manifest entry limit exceeded ({max_entries})"));
+            }
             value
                 .map_err(|error| format!("Avro read value error: {error}"))
-                .and_then(decode)
+                .and_then(&mut decode)
         })
         .collect()
 }
@@ -340,10 +412,11 @@ where
 fn decode_iceberg_avro<T, F>(
     bytes: &[u8],
     partition_type: &StructType,
+    max_entries: usize,
     decode: F,
 ) -> Result<Vec<T>, String>
 where
-    F: Fn(AvroValue) -> Result<T, String>,
+    F: FnMut(AvroValue) -> Result<T, String> + Clone,
 {
     let (has_named_schema, requires_iceberg_codec) = partition_type.fields().iter().fold(
         (false, false),
@@ -354,21 +427,23 @@ where
         },
     );
     if !has_named_schema {
-        return decode_avro_values(bytes, &decode);
+        return decode_avro_values(bytes, max_entries, &decode);
     }
 
     if !requires_iceberg_codec {
         let normalized_header = partition_avro_header(bytes, partition_type, false)?;
-        return decode_avro_values(&normalized_header, &decode);
+        return decode_avro_values(&normalized_header, max_entries, &decode);
     }
 
     let iceberg_result = partition_avro_header(bytes, partition_type, true)
-        .and_then(|encoded_header| decode_avro_values(&encoded_header, &decode));
+        .and_then(|encoded_header| decode_avro_values(&encoded_header, max_entries, &decode));
     match iceberg_result {
         Ok(values) => Ok(values),
         Err(iceberg_error) => {
-            let standard_result = partition_avro_header(bytes, partition_type, false)
-                .and_then(|normalized_header| decode_avro_values(&normalized_header, &decode));
+            let standard_result =
+                partition_avro_header(bytes, partition_type, false).and_then(|normalized_header| {
+                    decode_avro_values(&normalized_header, max_entries, &decode)
+                });
             standard_result.map_err(|standard_error| {
                 format!(
                     "Iceberg partition decoding failed ({iceberg_error}); standard Avro fallback also failed ({standard_error})"
@@ -378,6 +453,27 @@ where
     }
 }
 
+fn validate_data_file_version(file: &DataFile, version: FormatVersion) -> Result<(), String> {
+    if version == FormatVersion::V1 {
+        if file.content != DataContentType::Data {
+            return Err("Iceberg V1 manifests cannot contain delete files".into());
+        }
+        if !file.equality_ids.is_empty() || file.referenced_data_file.is_some() {
+            return Err("Iceberg V1 cannot represent equality_ids or referenced_data_file".into());
+        }
+    }
+    if version < FormatVersion::V3
+        && (file.first_row_id.is_some()
+            || file.content_offset.is_some()
+            || file.content_size_in_bytes.is_some())
+    {
+        return Err(
+            "Iceberg first_row_id, content_offset and content_size_in_bytes require V3".into(),
+        );
+    }
+    Ok(())
+}
+
 /// Convert data files to avro bytes and write to writer. Return the bytes written.
 pub fn write_data_files_to_avro<W: std::io::Write>(
     writer: &mut W,
@@ -385,12 +481,16 @@ pub fn write_data_files_to_avro<W: std::io::Write>(
     partition_type: &StructType,
     version: FormatVersion,
 ) -> Result<usize, String> {
-    let (declared_schema, encoding_schema) = schema::data_file_schemas(partition_type, version);
+    let (declared_schema, encoding_schema) = schema::data_file_schemas(partition_type, version)?;
     let mut avro_writer = create_avro_writer(&encoding_schema, Vec::new())
         .map_err(|error| format!("Avro writer creation error: {error}"))?;
 
     for data_file in data_files {
-        let serde_df = _serde::DataFileSerde::from_data_file(data_file, partition_type)?;
+        validate_data_file_version(&data_file, version)?;
+        let mut serde_df = _serde::DataFileSerde::from_data_file(data_file, partition_type)?;
+        if version == FormatVersion::V1 {
+            serde_df.block_size_in_bytes.get_or_insert(67_108_864);
+        }
         let value = to_value(serde_df)
             .map_err(|e| format!("Avro to_value error: {e}"))?
             .resolve(&encoding_schema)
@@ -403,7 +503,7 @@ pub fn write_data_files_to_avro<W: std::io::Write>(
     let encoded = avro_writer
         .into_inner()
         .map_err(|e| format!("Avro writer finalize error: {e}"))?;
-    let output = replace_avro_schema_header(&encoded, &declared_schema)?;
+    let output = replace_avro_schema_header(&encoded, &declared_schema, partition_type)?;
     writer
         .write_all(&output)
         .map_err(|error| format!("Avro output write error: {error}"))?;
@@ -422,7 +522,7 @@ pub fn read_data_files_from_avro<R: std::io::Read>(
     reader
         .read_to_end(&mut bytes)
         .map_err(|error| format!("Avro input read error: {error}"))?;
-    decode_iceberg_avro(&bytes, partition_type, |value| {
+    decode_iceberg_avro(&bytes, partition_type, usize::MAX, |value| {
         let serde_df: _serde::DataFileSerde =
             avro_from_value(&value).map_err(|e| format!("Avro decode DataFile error: {e}"))?;
         serde_df.into_data_file(partition_spec_id, partition_type, Some(schema))
@@ -470,6 +570,24 @@ impl Manifest {
     pub(crate) fn try_from_avro_bytes(
         bs: &[u8],
     ) -> Result<(ManifestMetadata, Vec<ManifestEntry>), String> {
+        Self::decode_avro_entries(bs, |entry, _| Ok(entry))
+    }
+
+    /// Decode additional entry fields through the same partition codec and typed validation
+    /// as normal manifest reads, including the standard-Avro fallback for fixed partitions.
+    pub(crate) fn decode_avro_entries<T>(
+        bs: &[u8],
+        decode: impl Fn(ManifestEntry, &AvroValue) -> Result<T, String>,
+    ) -> Result<(ManifestMetadata, Vec<T>), String> {
+        Self::decode_avro_entries_with_limit(bs, usize::MAX, |entry, value, _| decode(entry, value))
+    }
+
+    /// Bound all records, including deleted entries, before collecting decoded values.
+    pub(crate) fn decode_avro_entries_with_limit<T>(
+        bs: &[u8],
+        max_entries: usize,
+        mut decode: impl FnMut(ManifestEntry, &AvroValue, FormatVersion) -> Result<T, String> + Clone,
+    ) -> Result<(ManifestMetadata, Vec<T>), String> {
         // Parse manifest metadata from avro user metadata
         let header = parse_avro_object_header(bs)?;
         let metadata = ManifestMetadata::parse_from_avro_meta(&header.metadata)?;
@@ -479,28 +597,24 @@ impl Manifest {
             .partition_spec
             .partition_type(&metadata.schema)
             .map_err(|e| format!("Partition type error: {e}"))?;
-        let entries = decode_iceberg_avro(bs, &partition_type, |value| {
-            let entry = match metadata.format_version {
+        let version = metadata.format_version;
+        let partition = &partition_type;
+        let table_schema = &metadata.schema;
+        let spec_id = metadata.partition_spec.spec_id();
+        let entries = decode_iceberg_avro(bs, partition, max_entries, move |value| {
+            let entry = match version {
                 FormatVersion::V1 => {
                     let entry: _serde::ManifestEntryV1 = avro_from_value(&value)
                         .map_err(|e| format!("Avro decode v1 entry error: {e}"))?;
-                    entry.into_entry(
-                        metadata.partition_spec.spec_id(),
-                        &partition_type,
-                        Some(&metadata.schema),
-                    )?
+                    entry.into_entry(spec_id, partition, Some(table_schema))?
                 }
                 FormatVersion::V2 | FormatVersion::V3 => {
                     let entry: _serde::ManifestEntryV2 = avro_from_value(&value)
                         .map_err(|e| format!("Avro decode entry error: {e}"))?;
-                    entry.into_entry(
-                        metadata.partition_spec.spec_id(),
-                        &partition_type,
-                        Some(&metadata.schema),
-                    )?
+                    entry.into_entry(spec_id, partition, Some(table_schema))?
                 }
             };
-            Ok(entry)
+            decode(entry, &value, version)
         })?;
 
         Ok((metadata, entries))
@@ -531,11 +645,29 @@ mod tests {
     use apache_avro::{Writer as AvroWriter, to_value};
     use serde_json::{Value as JsonValue, json};
 
-    use super::{read_data_files_from_avro, rewrite_partition_schema};
+    use super::{read_data_files_from_avro, rewrite_partition_schema, write_data_files_to_avro};
     use crate::spec::types::{NestedField, PrimitiveType, StructType, Type};
     use crate::spec::{
         DataContentType, DataFile, DataFileFormat, FormatVersion, Literal, PrimitiveLiteral, Schema,
     };
+
+    #[test]
+    fn data_file_writer_rejects_zero_decimal_precision() {
+        let partition_type = StructType::new(vec![Arc::new(NestedField::optional(
+            1000,
+            "p",
+            Type::Primitive(PrimitiveType::Decimal {
+                precision: 0,
+                scale: 0,
+            }),
+        ))]);
+        let mut output = Vec::new();
+        assert_eq!(
+            write_data_files_to_avro(&mut output, [], &partition_type, FormatVersion::V2),
+            Err("Avro decimal precision must be positive".to_string())
+        );
+        assert!(output.is_empty());
+    }
 
     #[test]
     fn test_rewrite_partition_schema_preserves_external_record_layout() {
@@ -648,6 +780,59 @@ mod tests {
     }
 
     #[test]
+    fn legacy_nullable_partition_records_remain_readable() -> Result<(), String> {
+        let table_schema = Schema::builder()
+            .with_fields([Arc::new(NestedField::optional(
+                1,
+                "p",
+                Type::Primitive(PrimitiveType::Long),
+            ))])
+            .build()?;
+        let partition_type = StructType::new(vec![Arc::new(NestedField::optional(
+            1000,
+            "p",
+            Type::Primitive(PrimitiveType::Long),
+        ))]);
+        let (_, encoding_schema) =
+            super::schema::data_file_schemas(&partition_type, FormatVersion::V2)?;
+        let mut schema =
+            serde_json::to_value(&encoding_schema).map_err(|error| error.to_string())?;
+        let partition = super::find_avro_field_type(&mut schema, 102).ok_or("missing partition")?;
+        *partition = json!(["null", partition.clone()]);
+        let schema = apache_avro::Schema::parse_str(&schema.to_string())
+            .map_err(|error| error.to_string())?;
+        let mut file: super::_serde::DataFileSerde = serde_json::from_value(json!({
+            "file_path": "data.parquet", "file_format": "PARQUET",
+            "record_count": 1, "file_size_in_bytes": 20
+        }))
+        .map_err(|error| error.to_string())?;
+        file.partition = Some(crate::spec::types::RawLiteral::from_struct_values(
+            &[Some(Literal::Primitive(PrimitiveLiteral::Long(7)))],
+            &partition_type,
+        )?);
+        let value = to_value(file)
+            .and_then(|value| value.resolve(&schema))
+            .map_err(|error| error.to_string())?;
+        let mut writer = AvroWriter::new(&schema, Vec::new()).map_err(|error| error.to_string())?;
+        writer
+            .append_value(value)
+            .map_err(|error| error.to_string())?;
+        let bytes = writer.into_inner().map_err(|error| error.to_string())?;
+        let files = read_data_files_from_avro(
+            &mut bytes.as_slice(),
+            &table_schema,
+            0,
+            &partition_type,
+            FormatVersion::V2,
+        )?;
+        assert_eq!(
+            files[0].partition,
+            vec![Some(Literal::Primitive(PrimitiveLiteral::Long(7)))]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn test_read_data_files_falls_back_after_typed_fixed_decode_error() -> Result<(), String> {
         let table_schema = Schema::builder()
             .with_fields([
@@ -704,7 +889,15 @@ mod tests {
             content_size_in_bytes: None,
         };
         let (legacy_schema, _) =
-            super::schema::data_file_schemas(&partition_type, FormatVersion::V2);
+            super::schema::data_file_schemas(&partition_type, FormatVersion::V2)?;
+        let mut null_partition_file = data_file.clone();
+        null_partition_file.partition = vec![None, None];
+        let null_value = to_value(super::_serde::DataFileSerde::from_data_file(
+            null_partition_file,
+            &partition_type,
+        )?)
+        .and_then(|value| value.resolve(&legacy_schema))
+        .map_err(|error| error.to_string())?;
         let value = to_value(super::_serde::DataFileSerde::from_data_file(
             data_file,
             &partition_type,
@@ -714,6 +907,10 @@ mod tests {
         .map_err(|error| format!("Avro resolve error: {error}"))?;
         let mut writer = AvroWriter::new(&legacy_schema, Vec::new())
             .map_err(|error| format!("Avro writer creation error: {error}"))?;
+        // The first attempt decodes one complete record before failing on fixed values.
+        writer
+            .append_value(null_value)
+            .map_err(|error| error.to_string())?;
         writer
             .append_value(value)
             .map_err(|error| format!("Avro append error: {error}"))?;
@@ -728,7 +925,7 @@ mod tests {
                 .ok_or_else(|| "Avro schema header metadata is missing".to_string())?,
         )
         .map_err(|error| format!("Avro schema JSON error: {error}"))?;
-        let partition_fields = super::partition_avro_fields(&mut header_schema)?;
+        let partition_fields = super::partition_avro_fields(&mut header_schema, 102)?;
         let (first_field, remaining_fields) = partition_fields
             .split_first_mut()
             .ok_or_else(|| "First partition field is missing".to_string())?;
@@ -747,6 +944,37 @@ mod tests {
             .map_err(|error| format!("Avro schema serialization error: {error}"))?;
         let bytes = super::replace_avro_schema_header_bytes(&bytes, header_schema)?;
 
+        let decode = |value| {
+            let file: super::_serde::DataFileSerde =
+                apache_avro::from_value(&value).map_err(|error| error.to_string())?;
+            file.into_data_file(0, &partition_type, Some(&table_schema))
+        };
+        let iceberg_bytes = super::partition_avro_header(&bytes, &partition_type, true)?;
+        let decoded = std::cell::Cell::new(0);
+        assert!(
+            super::decode_avro_values(&iceberg_bytes, 2, &|value| {
+                let file = decode(value)?;
+                decoded.set(decoded.get() + 1);
+                Ok(file)
+            })
+            .is_err()
+        );
+        assert_eq!(decoded.get(), 1);
+        // Row lineage and materialization budgets must restart along with the codec.
+        let mut ordinal = 0;
+        let ordinals = super::decode_iceberg_avro(&bytes, &partition_type, 2, move |value| {
+            decode(value)?;
+            ordinal += 1;
+            Ok(ordinal)
+        })?;
+        assert_eq!(ordinals, vec![1, 2]);
+        assert!(
+            super::decode_iceberg_avro(&bytes, &partition_type, 1, decode)
+                .err()
+                .ok_or("expected entry budget error")?
+                .contains("Manifest entry limit exceeded")
+        );
+
         let parsed = read_data_files_from_avro(
             &mut Cursor::new(bytes),
             &table_schema,
@@ -754,8 +982,9 @@ mod tests {
             &partition_type,
             FormatVersion::V2,
         )?;
-        assert_eq!(parsed.len(), 1);
-        assert_eq!(parsed[0].partition, expected_partition);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].partition, vec![None, None]);
+        assert_eq!(parsed[1].partition, expected_partition);
         Ok(())
     }
 }

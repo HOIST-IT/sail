@@ -1,19 +1,22 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion::common::{Result, plan_datafusion_err};
 use datafusion_common::plan_err;
 use sail_catalog::credentials::{
-    CatalogCredentials, EmptyCatalogCredentials, FileCatalogCredentials, StaticCatalogCredentials,
+    BasicCatalogCredentials, CatalogCredentials, EmptyCatalogCredentials, FileCatalogCredentials,
+    StaticCatalogCredentials,
 };
-use sail_catalog::error::CatalogResult;
+use sail_catalog::error::{CatalogError, CatalogResult};
 use sail_catalog::manager::{CatalogManager, CatalogManagerOptions};
 use sail_catalog::provider::{
     CachingCatalogProvider, CatalogCacheManager, CatalogProvider, RuntimeAwareCatalogProvider,
 };
 use sail_catalog_glue::{GlueCatalogConfig, GlueCatalogProvider};
 use sail_catalog_hms::{HmsCatalogConfig, HmsCatalogProvider};
-use sail_catalog_iceberg::{IcebergRestCatalogOptions, IcebergRestCatalogProvider};
+use sail_catalog_iceberg::{IcebergRestCatalogOptions, IcebergRestCatalogProvider, SigV4Options};
 use sail_catalog_memory::MemoryCatalogProvider;
 use sail_catalog_onelake::{OneLakeApiKind, OneLakeCatalogProvider};
 use sail_catalog_system::{SYSTEM_CATALOG_NAME, SystemCatalogProvider};
@@ -51,9 +54,15 @@ pub fn create_catalog_manager(
                     warehouse,
                     prefix,
                     namespace_separator,
+                    access_delegation,
                     oauth_access_token,
                     bearer_access_token,
                     bearer_access_token_file,
+                    username,
+                    password,
+                    sigv4_enabled,
+                    signing_region,
+                    signing_name,
                     cache,
                 } => {
                     let mut properties = HashMap::new();
@@ -70,32 +79,43 @@ pub fn create_catalog_manager(
                             namespace_separator.to_string(),
                         );
                     }
+                    if let Some(access_delegation) = access_delegation {
+                        properties.insert(
+                            "access-delegation".to_string(),
+                            access_delegation.to_string(),
+                        );
+                    }
                     let credentials = iceberg_rest_credentials(
                         bearer_access_token_file.as_ref(),
                         bearer_access_token.as_ref(),
                         oauth_access_token.as_ref(),
-                    );
+                        username.as_ref(),
+                        password.as_ref(),
+                    )?;
 
-                    let runtime_aware = RuntimeAwareCatalogProvider::try_new(
+                    let sigv4 = sigv4_enabled.unwrap_or(false).then(|| SigV4Options {
+                        region: signing_region.clone(),
+                        service: signing_name
+                            .clone()
+                            .unwrap_or_else(|| "execute-api".to_string()),
+                    });
+
+                    wrap_remote_catalog_provider(
+                        name,
+                        cache,
+                        &cache_manager,
+                        &runtime,
                         || {
-                            let provider = IcebergRestCatalogProvider::new(
+                            IcebergRestCatalogProvider::new(
                                 name.to_string(),
                                 IcebergRestCatalogOptions {
                                     credentials,
                                     properties,
+                                    sigv4,
                                 },
-                            );
-                            Ok(provider)
+                            )
                         },
-                        runtime.io().clone(),
-                    )?;
-                    let provider = wrap_catalog_provider(
-                        Arc::new(runtime_aware),
-                        name,
-                        cache,
-                        &cache_manager,
-                    )?;
-                    Ok((name.to_string(), provider))
+                    )
                 }
                 CatalogType::Unity {
                     name,
@@ -103,39 +123,32 @@ pub fn create_catalog_manager(
                     default_catalog,
                     token,
                     cache,
-                } => {
-                    let runtime_aware = RuntimeAwareCatalogProvider::try_new(
-                        || {
-                            let config = UnityCatalogConfig::new(uri.clone(), token, None)?;
-                            let credentials = config
-                                .get_credential_provider()
-                                .map(|credentials| {
-                                    Arc::new(credentials) as Arc<dyn CatalogCredentials>
-                                })
-                                .unwrap_or_else(|| Arc::new(EmptyCatalogCredentials));
-                            let default_catalog = default_catalog
-                                .clone()
-                                .unwrap_or_else(|| "unity".to_string());
-                            UnityCatalogProvider::new(
-                                name.to_string(),
-                                UnityCatalogOptions {
-                                    default_catalog,
-                                    uri: config.uri,
-                                    credentials,
-                                    quote_object_name: true,
-                                },
-                            )
-                        },
-                        runtime.io().clone(),
-                    )?;
-                    let provider = wrap_catalog_provider(
-                        Arc::new(runtime_aware),
-                        name,
-                        cache,
-                        &cache_manager,
-                    )?;
-                    Ok((name.to_string(), provider))
-                }
+                } => wrap_remote_catalog_provider(
+                    name,
+                    cache,
+                    &cache_manager,
+                    &runtime,
+                    || {
+                        let config = UnityCatalogConfig::new(uri.clone(), token, None)?;
+                        let credentials = config
+                            .get_credential_provider()
+                            .map(|credentials| {
+                                Arc::new(credentials) as Arc<dyn CatalogCredentials>
+                            })
+                            .unwrap_or_else(|| Arc::new(EmptyCatalogCredentials));
+                        let default_catalog = default_catalog
+                            .clone()
+                            .unwrap_or_else(|| "unity".to_string());
+                        UnityCatalogProvider::new(
+                            name.to_string(),
+                            UnityCatalogOptions {
+                                default_catalog,
+                                uri: config.uri,
+                                credentials,
+                            },
+                        )
+                    },
+                ),
                 CatalogType::OneLake {
                     name,
                     url,
@@ -167,7 +180,11 @@ pub fn create_catalog_manager(
                         OneLakeApi::Delta => OneLakeApiKind::Delta,
                         OneLakeApi::Iceberg => OneLakeApiKind::Iceberg,
                     };
-                    let runtime_aware = RuntimeAwareCatalogProvider::try_new(
+                    wrap_remote_catalog_provider(
+                        name,
+                        cache,
+                        &cache_manager,
+                        &runtime,
                         || {
                             OneLakeCatalogProvider::new(
                                 name.clone(),
@@ -178,15 +195,7 @@ pub fn create_catalog_manager(
                                 token.clone(),
                             )
                         },
-                        runtime.io().clone(),
-                    )?;
-                    let provider = wrap_catalog_provider(
-                        Arc::new(runtime_aware),
-                        name,
-                        cache,
-                        &cache_manager,
-                    )?;
-                    Ok((name.to_string(), provider))
+                    )
                 }
                 CatalogType::Glue {
                     name,
@@ -200,17 +209,9 @@ pub fn create_catalog_manager(
                         region: region.clone(),
                         endpoint_url: endpoint_url.clone(),
                     };
-                    let runtime_aware = RuntimeAwareCatalogProvider::try_new(
-                        || Ok(GlueCatalogProvider::new(name.to_string(), config)),
-                        runtime.io().clone(),
-                    )?;
-                    let provider = wrap_catalog_provider(
-                        Arc::new(runtime_aware),
-                        name,
-                        cache,
-                        &cache_manager,
-                    )?;
-                    Ok((name.to_string(), provider))
+                    wrap_remote_catalog_provider(name, cache, &cache_manager, &runtime, || {
+                        Ok(GlueCatalogProvider::new(name.to_string(), config))
+                    })
                 }
                 CatalogType::HiveMetastore {
                     name,
@@ -230,11 +231,9 @@ pub fn create_catalog_manager(
                         min_sasl_qop: min_sasl_qop.clone(),
                         connect_timeout_secs: *connect_timeout_secs,
                     };
-                    let provider =
-                        HmsCatalogProvider::try_new(name.to_string(), config, runtime.clone())?;
-                    let provider =
-                        wrap_catalog_provider(Arc::new(provider), name, cache, &cache_manager)?;
-                    Ok((name.to_string(), provider))
+                    wrap_remote_catalog_provider(name, cache, &cache_manager, &runtime, || {
+                        HmsCatalogProvider::try_new(name.to_string(), config)
+                    })
                 }
             }
         })
@@ -278,6 +277,24 @@ pub fn create_catalog_manager(
         .map_err(|e| plan_datafusion_err!("failed to create catalog manager: {e}"))
 }
 
+fn wrap_remote_catalog_provider<P, F>(
+    name: &str,
+    cache_config: &CatalogCacheConfig,
+    cache_manager: &CatalogCacheManager,
+    runtime: &RuntimeHandle,
+    initializer: F,
+) -> CatalogResult<(String, Arc<dyn CatalogProvider>)>
+where
+    P: CatalogProvider + 'static,
+    F: FnOnce() -> CatalogResult<P>,
+{
+    let runtime_aware =
+        RuntimeAwareCatalogProvider::try_new(initializer, runtime.primary().clone())?;
+    let provider =
+        wrap_catalog_provider(Arc::new(runtime_aware), name, cache_config, cache_manager)?;
+    Ok((name.to_string(), provider))
+}
+
 fn wrap_catalog_provider(
     inner: Arc<dyn CatalogProvider>,
     name: &str,
@@ -316,23 +333,52 @@ fn wrap_catalog_provider(
 
 /// Credentials for an Iceberg REST catalog. A token file takes precedence over
 /// a static token: its contents are re-read per request, so a rotated projected
-/// service account token is picked up without a restart.
+/// service account token is picked up without a restart. Basic authentication
+/// uses a different `Authorization` scheme, so it is rejected together with the
+/// token options instead of one silently winning over the other.
 fn iceberg_rest_credentials(
     bearer_access_token_file: Option<&String>,
     bearer_access_token: Option<&SecretString>,
     oauth_access_token: Option<&SecretString>,
-) -> Arc<dyn CatalogCredentials> {
+    username: Option<&String>,
+    password: Option<&SecretString>,
+) -> CatalogResult<Arc<dyn CatalogCredentials>> {
+    match (username, password) {
+        (Some(username), Some(password)) => {
+            if bearer_access_token_file.is_some()
+                || bearer_access_token.is_some()
+                || oauth_access_token.is_some()
+            {
+                return Err(CatalogError::InvalidArgument(
+                    "Iceberg REST catalog options 'username' and 'password' cannot be \
+                     combined with a token option"
+                        .to_string(),
+                ));
+            }
+            return Ok(Arc::new(BasicCatalogCredentials::new(
+                username,
+                password.expose_secret(),
+            )));
+        }
+        (None, None) => {}
+        _ => {
+            return Err(CatalogError::InvalidArgument(
+                "Iceberg REST catalog options 'username' and 'password' must be set together"
+                    .to_string(),
+            ));
+        }
+    }
     if let Some(path) = bearer_access_token_file {
-        Arc::new(FileCatalogCredentials::new(path)) as Arc<dyn CatalogCredentials>
+        Ok(Arc::new(FileCatalogCredentials::new(path)) as Arc<dyn CatalogCredentials>)
     } else {
-        bearer_access_token
+        Ok(bearer_access_token
             .or(oauth_access_token)
             .map(|token| {
                 Arc::new(StaticCatalogCredentials::new(
                     token.expose_secret().to_string(),
                 )) as Arc<dyn CatalogCredentials>
             })
-            .unwrap_or_else(|| Arc::new(EmptyCatalogCredentials))
+            .unwrap_or_else(|| Arc::new(EmptyCatalogCredentials)))
     }
 }
 
@@ -360,8 +406,7 @@ mod tests {
             },
         }];
         config.catalog.default_catalog = Some("hms".to_string());
-        let handle = tokio::runtime::Handle::current();
-        let runtime = RuntimeHandle::new(handle.clone(), handle);
+        let runtime = RuntimeHandle::current();
         create_catalog_manager(&config, runtime, Arc::new(CatalogCacheManager::new()))
             .expect("catalog manager creation should succeed");
     }
@@ -380,8 +425,7 @@ mod tests {
             },
         }];
 
-        let handle = tokio::runtime::Handle::current();
-        let runtime = RuntimeHandle::new(handle.clone(), handle.clone());
+        let runtime = RuntimeHandle::current();
         let cache_manager = Arc::new(CatalogCacheManager::new());
 
         // First session
@@ -416,8 +460,7 @@ mod tests {
             },
         }];
 
-        let handle = tokio::runtime::Handle::current();
-        let runtime = RuntimeHandle::new(handle.clone(), handle.clone());
+        let runtime = RuntimeHandle::current();
         let cache_manager = Arc::new(CatalogCacheManager::new());
 
         // Create manager
@@ -440,7 +483,8 @@ mod tests {
         let path = path.to_string_lossy().to_string();
         let static_token = SecretString::from("static-token".to_string());
 
-        let credentials = iceberg_rest_credentials(Some(&path), Some(&static_token), None);
+        let credentials =
+            iceberg_rest_credentials(Some(&path), Some(&static_token), None, None, None).unwrap();
         assert_eq!(
             credentials.retrieve().await.unwrap(),
             Some("file-token".to_string())
@@ -450,7 +494,7 @@ mod tests {
     #[tokio::test]
     async fn iceberg_credentials_use_the_static_bearer_token() {
         let token = SecretString::from("static-token".to_string());
-        let credentials = iceberg_rest_credentials(None, Some(&token), None);
+        let credentials = iceberg_rest_credentials(None, Some(&token), None, None, None).unwrap();
         assert_eq!(
             credentials.retrieve().await.unwrap(),
             Some("static-token".to_string())
@@ -460,7 +504,7 @@ mod tests {
     #[tokio::test]
     async fn iceberg_credentials_fall_back_to_the_oauth_token() {
         let token = SecretString::from("oauth-token".to_string());
-        let credentials = iceberg_rest_credentials(None, None, Some(&token));
+        let credentials = iceberg_rest_credentials(None, None, Some(&token), None, None).unwrap();
         assert_eq!(
             credentials.retrieve().await.unwrap(),
             Some("oauth-token".to_string())
@@ -469,7 +513,44 @@ mod tests {
 
     #[tokio::test]
     async fn iceberg_credentials_are_empty_without_any_token() {
-        let credentials = iceberg_rest_credentials(None, None, None);
+        let credentials = iceberg_rest_credentials(None, None, None, None, None).unwrap();
         assert_eq!(credentials.retrieve().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn iceberg_credentials_use_basic_authentication() {
+        let username = "user".to_string();
+        let password = SecretString::from("pass".to_string());
+        let credentials =
+            iceberg_rest_credentials(None, None, None, Some(&username), Some(&password)).unwrap();
+        assert_eq!(
+            credentials.retrieve().await.unwrap(),
+            Some("dXNlcjpwYXNz".to_string())
+        );
+        assert_eq!(credentials.scheme(), "Basic");
+    }
+
+    #[tokio::test]
+    async fn iceberg_credentials_reject_an_incomplete_basic_configuration() {
+        let username = "user".to_string();
+        let error = iceberg_rest_credentials(None, None, None, Some(&username), None).unwrap_err();
+        assert!(
+            matches!(&error, CatalogError::InvalidArgument(message) if message.contains("must be set together")),
+            "unexpected error: {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn iceberg_credentials_reject_basic_authentication_with_a_token() {
+        let username = "user".to_string();
+        let password = SecretString::from("pass".to_string());
+        let token = SecretString::from("static-token".to_string());
+        let error =
+            iceberg_rest_credentials(None, Some(&token), None, Some(&username), Some(&password))
+                .unwrap_err();
+        assert!(
+            matches!(&error, CatalogError::InvalidArgument(message) if message.contains("cannot be combined")),
+            "unexpected error: {error:?}"
+        );
     }
 }

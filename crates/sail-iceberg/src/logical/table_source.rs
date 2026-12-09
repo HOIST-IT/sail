@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::SchemaRef;
@@ -36,6 +38,22 @@ impl IcebergTableSource {
         Self {
             scan,
             prepared: None,
+        }
+    }
+
+    /// Preserve file provenance without invalidating the prepared file selection.
+    pub fn with_input_file_metadata_required(&self) -> Self {
+        if self.scan.input_file_metadata_required() {
+            return self.clone();
+        }
+        Self {
+            scan: Arc::new(
+                self.scan
+                    .as_ref()
+                    .clone()
+                    .with_input_file_metadata_required(),
+            ),
+            prepared: self.prepared.clone(),
         }
     }
 

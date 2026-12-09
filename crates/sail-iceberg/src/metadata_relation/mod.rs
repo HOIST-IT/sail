@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Iceberg metadata relations.
 
 pub(crate) mod entries;
@@ -22,7 +24,6 @@ pub(crate) use provider::metadata_relation_provider;
 mod tests {
     use std::collections::HashMap;
 
-    use crate::options::ResolveOptions;
     use datafusion::arrow::array::{Array, BooleanArray, Int64Array, StringArray};
     use datafusion::arrow::datatypes::DataType;
     use datafusion::common::Result;
@@ -30,6 +31,7 @@ mod tests {
     use super::{
         IcebergMetadataRelationType, history, manifests, metadata_log_entries, refs, snapshots,
     };
+    use crate::options::ResolveOptions;
     use crate::spec::{
         FormatVersion, ManifestContentType, ManifestFile, MetadataLog, Operation, PartitionSpec,
         Schema, Snapshot, SnapshotLog, SnapshotReference, SnapshotRetention, Summary,
@@ -230,7 +232,7 @@ mod tests {
         .await?;
         // Manifests do not exist until after planning.
         let plan = provider
-            .scan(&driver.state(), Some(&vec![1, 5]), &[], None)
+            .scan(&driver.state(), Some(&[1, 5]), &[], None)
             .await?;
         assert_eq!(plan.output_partitioning().partition_count(), 2);
         let scan = plan
@@ -506,13 +508,11 @@ mod tests {
                     .is_supported()
             );
         }
-        for name in ["position_deletes"] {
-            assert!(
-                !IcebergMetadataRelationType::parse(name)
-                    .expect("recognized deferred metadata table")
-                    .is_supported()
-            );
-        }
+        assert!(
+            !IcebergMetadataRelationType::parse("position_deletes")
+                .expect("recognized deferred metadata table")
+                .is_supported()
+        );
     }
 
     #[test]

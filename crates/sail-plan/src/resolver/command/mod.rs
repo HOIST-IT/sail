@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use std::sync::Arc;
 
 use async_recursion::async_recursion;
@@ -24,6 +26,7 @@ mod procedure;
 mod row_level;
 mod show;
 mod table_properties;
+mod truncate;
 mod update;
 mod variable;
 mod with_relations;
@@ -57,6 +60,17 @@ impl PlanResolver<'_> {
                 self.resolve_command_call_procedure(procedure, arguments, named_arguments, state)
                     .await
             }
+            CommandNode::CallTableProcedure {
+                format,
+                procedure,
+                target,
+                arguments,
+            } => {
+                self.resolve_command_call_table_procedure(
+                    format, procedure, target, arguments, state,
+                )
+                .await
+            }
             CommandNode::CurrentDatabase => {
                 self.resolve_catalog_command(CatalogCommand::CurrentDatabase)
             }
@@ -65,6 +79,8 @@ impl PlanResolver<'_> {
                     database: database.into(),
                 })
             }
+            CommandNode::SetCurrentNamespace { name } => self
+                .resolve_catalog_command(CatalogCommand::SetCurrentNamespace { name: name.into() }),
             CommandNode::ListDatabases { qualifier, pattern } => {
                 self.resolve_catalog_command(CatalogCommand::ListDatabases {
                     qualifier: qualifier.map(|x| x.into()).unwrap_or_default(),
@@ -135,6 +151,7 @@ impl PlanResolver<'_> {
             CommandNode::GetFunction { function } => {
                 self.resolve_catalog_command(CatalogCommand::GetFunction {
                     function: function.into(),
+                    system_functions: list_built_in_function_statuses(),
                 })
             }
             CommandNode::DatabaseExists { database } => {
@@ -155,6 +172,14 @@ impl PlanResolver<'_> {
             }
             CommandNode::CreateTable { table, definition } => {
                 self.resolve_catalog_create_table(table, definition, state)
+                    .await
+            }
+            CommandNode::CloneTable {
+                table,
+                source,
+                definition,
+            } => {
+                self.resolve_catalog_clone_table(table, source, definition)
                     .await
             }
             CommandNode::CreateTableAsSelect {
@@ -326,6 +351,9 @@ impl PlanResolver<'_> {
                 };
                 self.resolve_command_delete(delete, state).await
             }
+            CommandNode::TruncateTable { table } => {
+                self.resolve_command_truncate(table, state).await
+            }
             CommandNode::AlterTable {
                 table,
                 if_exists,
@@ -378,11 +406,11 @@ impl PlanResolver<'_> {
             CommandNode::CommentOnDatabase { .. } => {
                 Err(PlanError::todo("CommandNode::CommentOnDatabase"))
             }
-            CommandNode::CommentOnTable { .. } => {
-                Err(PlanError::todo("CommandNode::CommentOnTable"))
+            CommandNode::CommentOnTable { table, value } => {
+                self.resolve_comment_on_table(table, value).await
             }
-            CommandNode::CommentOnColumn { .. } => {
-                Err(PlanError::todo("CommandNode::CommentOnColumn"))
+            CommandNode::CommentOnColumn { column, value } => {
+                self.resolve_comment_on_column(column, value).await
             }
         }
     }

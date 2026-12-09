@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -6,11 +8,11 @@ use chrono::Utc;
 use datafusion::arrow::datatypes::{DataType as ArrowDataType, Field, Schema, SchemaRef};
 use datafusion::catalog::Session;
 use datafusion::common::{DFSchema, DataFusionError, Result, not_impl_err, plan_err};
-use datafusion::datasource::listing::ListingTableUrl;
-use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::logical_expr::{LogicalPlan, TableSource};
 use datafusion::physical_plan::ExecutionPlan;
+use datafusion::prelude::SessionConfig;
 use datafusion_expr::expr::Sort;
+use datafusion_expr::utils::split_conjunction;
 use datafusion_expr::{Expr, Extension, UserDefinedLogicalNodeCore};
 use educe::Educe;
 use sail_common_datafusion::catalog::delta::{
@@ -23,25 +25,31 @@ use sail_common_datafusion::catalog::{
 use sail_common_datafusion::column_features::{
     ColumnFeatureKey, ColumnFeatures, SAIL_WRITE_TARGET_NULLABLE_METADATA_KEY,
 };
+use sail_common_datafusion::command::CommandOutput;
 use sail_common_datafusion::datasource::{
-    BucketBy, CATALOG_TABLE_OPTION, DataSource, OptionLayer, PhysicalSinkMode, SinkInfo, SinkMode,
-    SourceInfo, create_sort_order, find_path_in_options,
+    BucketBy, CATALOG_TABLE_OPTION, DataSource, DeltaCheckConstraintExpr, DeltaConstraintViolation,
+    LakeSnapshotPins, OptionLayer, PhysicalSinkMode, SinkInfo, SinkMode, SourceInfo,
+    create_sort_order, find_path_in_options,
 };
 use sail_common_datafusion::lakesource::{
     LakeSource, LakeSourceAlterTableOperation, LakeSourceCreateTableColumn,
     LakeSourceCreateTableInfo, LakeSourceCreateTableResult, LakeSourceMetadata, RowLevelOperation,
 };
+use sail_common_datafusion::logical_expr::ExprWithSource;
+use sail_common_datafusion::session::config::SessionConfigService;
 use sail_common_datafusion::streaming::event::schema::is_flow_event_schema;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_common_datafusion::variant::with_variant_extension_if_marked_storage;
 use sail_data_source::options::ResolveOptions;
-use sail_data_source::resolve_listing_urls;
+use sail_data_source::resolve_table_url;
+use sail_logical_plan::check_constraints::apply_delta_check_constraint_filter;
 use url::Url;
 
 use crate::catalog_managed::{metadata_with_catalog_managed, protocol_with_catalog_managed};
 use crate::datasource::actions::adds_to_remove_actions;
-use crate::delta_log::StorageConfig;
+use crate::delta_log::{HeaderLoadMode, StorageConfig, has_contiguous_commit_entries_after};
 use crate::options::r#gen::{DeltaReadOptions, DeltaWriteOptions};
+use crate::options::session_replace_where_constraint_check;
 use crate::physical_plan::planner::{DeltaPhysicalPlanner, DeltaPlannerConfig, PlannerContext};
 use crate::schema::manager::{canonicalize_partition_columns, is_check_constraint_property};
 use crate::schema::type_widening::alter_column_type as alter_delta_column_type;
@@ -59,11 +67,13 @@ use crate::spec::{
     canonicalize_and_validate_table_properties, route_table_property_key,
 };
 use crate::table::{
-    DeltaTable, catalog_managed_commit_context, create_delta_table_with_object_store,
-    create_logstore_with_object_store, infer_delta_logical_metadata, infer_delta_logical_schema,
+    DeltaPinKey, DeltaSnapshot, PinnedSnapshotReload, catalog_managed_commit_context,
+    create_delta_table_with_object_store, create_logstore_with_object_store,
+    infer_delta_logical_metadata, infer_delta_logical_schema,
     load_catalog_managed_commits_for_snapshot, open_table_with_object_store_and_table_config,
+    pinned_version_unavailable_error, reload_pinned_snapshot,
 };
-use crate::transaction::CommitBuilder;
+use crate::transaction::{CommitBuilder, CommitProperties};
 use crate::{DeltaTableError, create_delta_source};
 
 /// Delta Lake implementation of [`LakeSource`].
@@ -95,10 +105,19 @@ impl DataSource for DeltaLakeSource {
             sort_order: _,
             options,
             read_case_sensitive: _,
+            snapshot_pins,
         } = info;
         let table_url = Self::parse_table_url(ctx, paths).await?;
         let options = DeltaReadOptions::resolve(ctx, options)?;
-        create_delta_source(ctx, table_url, schema, options, lakehouse_table).await
+        create_delta_source(
+            ctx,
+            table_url,
+            schema,
+            options,
+            lakehouse_table,
+            snapshot_pins.as_deref(),
+        )
+        .await
     }
 
     async fn infer_schema(&self, ctx: &dyn Session, info: SourceInfo) -> Result<SchemaRef> {
@@ -112,24 +131,38 @@ impl DataSource for DeltaLakeSource {
             sort_order: _,
             options,
             read_case_sensitive: _,
+            snapshot_pins,
         } = info;
         let table_url = Self::parse_table_url(ctx, paths).await?;
         let options = DeltaReadOptions::resolve(ctx, options)?;
-        infer_delta_logical_schema(ctx, table_url, schema, options, lakehouse_table).await
+        infer_delta_logical_schema(
+            ctx,
+            table_url,
+            schema,
+            options,
+            lakehouse_table,
+            snapshot_pins.as_deref(),
+        )
+        .await
     }
 
-    async fn create_writer(&self, _ctx: &dyn Session, info: SinkInfo) -> Result<LogicalPlan> {
+    async fn create_writer(&self, ctx: &dyn Session, info: SinkInfo) -> Result<LogicalPlan> {
         let Some(path) = find_path_in_options(&info.options) else {
             return plan_err!("missing path in Delta table options");
         };
         let SinkInfo {
             input,
+            identity_columns_to_track,
+            sql_insert,
             mode,
             partition_by,
             bucket_by,
             sort_order,
             options,
             lakehouse_table,
+            snapshot_pins,
+            overwrite_static_partition: _,
+            catalog_commit: _,
         } = info;
         if bucket_by.is_some() {
             return not_impl_err!("bucketing for Delta format");
@@ -137,10 +170,30 @@ impl DataSource for DeltaLakeSource {
         if partition_by.iter().any(|field| field.transform.is_some()) {
             return not_impl_err!("partition transforms for Delta format");
         }
+        // Capture the session setting in the incoming plan, before the writer adds
+        // retained old rows or CDF branches. Workers only execute the assertion.
+        let input = match &mode {
+            SinkMode::OverwriteIf { condition }
+                if session_replace_where_constraint_check(ctx.config())? =>
+            {
+                apply_delta_check_constraint_filter(
+                    input,
+                    &replace_where_constraints(condition),
+                    None,
+                )?
+            }
+            _ => input,
+        };
         Ok(LogicalPlan::Extension(Extension {
             node: Arc::new(DeltaWriteNode::new(
                 Arc::new(input),
                 DeltaWriteNodeOptions {
+                    identity_columns_to_track,
+                    output: if sql_insert {
+                        CommandOutput::Empty
+                    } else {
+                        CommandOutput::Count
+                    },
                     path,
                     mode,
                     partition_by,
@@ -148,14 +201,72 @@ impl DataSource for DeltaLakeSource {
                     sort_order,
                     options,
                     lakehouse_table,
+                    snapshot_pins,
                 },
             )),
         }))
     }
 }
 
+fn replace_where_constraints(condition: &ExprWithSource) -> Vec<DeltaCheckConstraintExpr> {
+    // Delta's extractConstraints ignores constant-only top-level conjuncts, not
+    // constants nested within column-bearing expressions (such as OR).
+    split_conjunction(&condition.expr)
+        .into_iter()
+        .filter(|expr| expr.any_column_refs())
+        .map(|expr| DeltaCheckConstraintExpr {
+            name: "replaceWhere".to_string(),
+            expression: condition
+                .source
+                .clone()
+                .unwrap_or_else(|| condition.expr.to_string()),
+            expr: expr.clone(),
+            violation: DeltaConstraintViolation::ReplaceWhere,
+        })
+        .collect()
+}
+
 #[async_trait]
 impl LakeSource for DeltaLakeSource {
+    fn selects_table_version(&self, options: &[(String, String)]) -> bool {
+        let Ok(resolved) = DeltaReadOptions::resolve_option_layers(vec![OptionLayer::OptionList {
+            items: options.to_vec(),
+        }]) else {
+            return false;
+        };
+        resolved.version_as_of.is_some()
+            || resolved.timestamp_as_of.is_some()
+            || (resolved.read_change_feed
+                && (resolved.ending_version.is_some() || resolved.ending_timestamp.is_some()))
+    }
+
+    fn pins_snapshot(&self, options: &[(String, String)]) -> bool {
+        let Ok(resolved) = DeltaReadOptions::resolve_option_layers(vec![OptionLayer::OptionList {
+            items: options.to_vec(),
+        }]) else {
+            return false;
+        };
+        resolved.version_as_of.is_none()
+            && resolved.timestamp_as_of.is_none()
+            && !resolved.read_change_feed
+    }
+
+    async fn prepare_shallow_clone(
+        &self,
+        ctx: &datafusion::execution::TaskContext,
+        source: futures::future::BoxFuture<'_, Result<String>>,
+        destination: &str,
+        mode: sail_common::spec::CreateTableMode,
+    ) -> Result<sail_common_datafusion::lakesource::LakeSourceClone> {
+        crate::clone::prepare(ctx, source, destination, mode).await
+    }
+
+    fn procedure_provider(
+        self: Arc<Self>,
+    ) -> Option<Arc<dyn sail_common_datafusion::lakeprocedure::LakeProcedureProvider>> {
+        Some(self)
+    }
+
     async fn table_properties(
         &self,
         ctx: &dyn Session,
@@ -199,17 +310,24 @@ impl LakeSource for DeltaLakeSource {
             sort_order: _,
             options,
             read_case_sensitive: _,
+            snapshot_pins,
         } = info;
         let table_url = Self::parse_table_url(ctx, paths).await?;
         let options = DeltaReadOptions::resolve(ctx, options)?;
-        let (schema, properties) =
-            infer_delta_logical_metadata(ctx, table_url, schema, options, lakehouse_table).await?;
-        Ok(LakeSourceMetadata { schema, properties })
+        infer_delta_logical_metadata(
+            ctx,
+            table_url,
+            schema,
+            options,
+            lakehouse_table,
+            snapshot_pins.as_deref(),
+        )
+        .await
     }
 
     async fn create_table_metadata(
         &self,
-        runtime_env: Arc<RuntimeEnv>,
+        ctx: &datafusion::execution::TaskContext,
         info: LakeSourceCreateTableInfo,
     ) -> Result<LakeSourceCreateTableResult> {
         let LakeSourceCreateTableInfo {
@@ -248,7 +366,8 @@ impl LakeSource for DeltaLakeSource {
         }
 
         let table_url = parse_location_to_url(&path)?;
-        let object_store = runtime_env
+        let object_store = ctx
+            .runtime_env()
             .object_store_registry
             .get_store(&table_url)
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
@@ -346,6 +465,7 @@ impl LakeSource for DeltaLakeSource {
         };
         let metadata_configuration = delta_create_table_metadata_configuration(properties)
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        validate_delta_retention_properties(ctx.session_config(), &metadata_configuration)?;
         let normalized_schema = normalize_delta_schema(&declared_schema);
         let mut kernel_schema = StructType::try_from(normalized_schema.as_ref())
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
@@ -395,7 +515,7 @@ impl LakeSource for DeltaLakeSource {
         )
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
         if let Some(comment) = comment {
-            metadata = metadata.with_description(comment);
+            metadata = metadata.with_description(Some(comment));
         }
         let mut protocol =
             protocol_for_metadata(&metadata).map_err(|e| DataFusionError::External(Box::new(e)))?;
@@ -453,7 +573,7 @@ impl LakeSource for DeltaLakeSource {
             );
         }
 
-        CommitBuilder::default()
+        CommitBuilder::from(CommitProperties::from_session_config(ctx.session_config())?)
             .with_actions(actions)
             .build(replace_snapshot, log_store, operation)
             .await
@@ -467,6 +587,21 @@ impl LakeSource for DeltaLakeSource {
         operation: RowLevelOperation,
     ) -> Result<LogicalPlan> {
         match operation {
+            RowLevelOperation::Truncate {
+                target_plan,
+                target,
+            } => {
+                let mode = sail_common_datafusion::datasource::RowLevelWriteMode::CopyOnWrite;
+                Ok(LogicalPlan::Extension(datafusion_expr::Extension {
+                    node: Arc::new(
+                        sail_logical_plan::row_level::RowLevelWriteNode::new_truncate(
+                            target_plan,
+                            mode,
+                            *target,
+                        )?,
+                    ),
+                }))
+            }
             RowLevelOperation::Delete(info) => crate::logical::delete::expand_delete_node(*info),
             RowLevelOperation::Update(info) => crate::logical::update::expand_update_node(*info),
             RowLevelOperation::Merge(info) => crate::logical::merge::expand_merge_node(*info),
@@ -568,7 +703,9 @@ impl LakeSource for DeltaLakeSource {
                 .await
             }
             LakeSourceAlterTableOperation::AddCheckConstraint { name, expression } => {
-                self.add_check_constraint(runtime_env, path, &name, &expression)
+                let commit_properties =
+                    CommitProperties::from_session_config(ctx.session_config())?;
+                self.add_check_constraint(runtime_env, path, &name, &expression, commit_properties)
                     .await
             }
         }?;
@@ -628,9 +765,11 @@ fn delta_alter_operation_name(operation: &LakeSourceAlterTableOperation) -> &'st
     }
 }
 
-#[derive(Clone, Debug, Educe)]
-#[educe(PartialEq, Eq, Hash, PartialOrd)]
+#[derive(Clone, Educe)]
+#[educe(Debug, PartialEq, Eq, Hash, PartialOrd)]
 pub struct DeltaWriteNodeOptions {
+    pub identity_columns_to_track: Vec<String>,
+    pub output: CommandOutput,
     pub path: String,
     pub mode: SinkMode,
     pub partition_by: Vec<CatalogPartitionField>,
@@ -639,6 +778,8 @@ pub struct DeltaWriteNodeOptions {
     #[educe(PartialEq(ignore), Hash(ignore), PartialOrd(ignore))]
     pub options: Vec<OptionLayer>,
     pub lakehouse_table: Option<LakehouseExecutionContext>,
+    #[educe(Debug(ignore), PartialEq(ignore), Hash(ignore), PartialOrd(ignore))]
+    pub snapshot_pins: Option<Arc<LakeSnapshotPins>>,
 }
 
 #[derive(Clone, Debug, Educe)]
@@ -654,8 +795,8 @@ impl DeltaWriteNode {
     pub fn new(input: Arc<LogicalPlan>, options: DeltaWriteNodeOptions) -> Self {
         Self {
             input,
+            schema: options.output.df_schema(),
             options,
-            schema: Arc::new(DFSchema::empty()),
         }
     }
 
@@ -702,6 +843,8 @@ pub(crate) async fn plan_delta_write(
     node: &DeltaWriteNode,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let DeltaWriteNodeOptions {
+        identity_columns_to_track,
+        output,
         path,
         mode,
         partition_by,
@@ -709,6 +852,7 @@ pub(crate) async fn plan_delta_write(
         sort_order,
         options,
         lakehouse_table,
+        snapshot_pins,
     } = node.options().clone();
 
     if is_flow_event_schema(logical_input.schema().as_arrow()) {
@@ -728,6 +872,7 @@ pub(crate) async fn plan_delta_write(
             }
         }
         SinkMode::OverwritePartitions => PhysicalSinkMode::OverwritePartitions,
+        SinkMode::ReplaceTable(_) => return plan_err!("staged table replacement requires Iceberg"),
     };
     let physical_sort = create_sort_order(ctx, sort_order, logical_input.schema())?;
     let requested_partition_columns = partition_by
@@ -763,33 +908,96 @@ pub(crate) async fn plan_delta_write(
                     LakehouseOperation::Create | LakehouseOperation::Register
                 )
         });
-    let table = match open_delta_write_planning_table(
-        ctx,
-        table_url.clone(),
-        object_store,
-        lakehouse_planning_context,
-    )
-    .await
-    {
-        Ok(table) => Some(table),
-        Err(DeltaTableError::InvalidTableLocation(_)) | Err(DeltaTableError::FileNotFound(_)) => {
-            None
+    // A committing write that reads its own table writes on the snapshot that the statement read,
+    // as one Delta transaction does, so that it removes the files that it read and commits on the
+    // version that it read. Reads that travel in time do not record their snapshots.
+    // Non-committing existence-check modes (`ErrorIfExists`, `IgnoreIfExists`) never commit
+    // against an existing table, so they inspect the current target directly.
+    let commits_existing_table = matches!(
+        mode,
+        PhysicalSinkMode::Append
+            | PhysicalSinkMode::Overwrite
+            | PhysicalSinkMode::OverwriteIf { .. }
+            | PhysicalSinkMode::OverwritePartitions
+    );
+    let pinned = if commits_existing_table {
+        match snapshot_pins {
+            Some(pins) => {
+                let pin_key = DeltaPinKey {
+                    table_url: table_url.clone(),
+                    catalog_managed: lakehouse_planning_context.is_some(),
+                };
+                pins.get::<DeltaPinKey, DeltaSnapshot>(&pin_key)?
+            }
+            None => None,
         }
-        Err(err) => return Err(DataFusionError::External(Box::new(err))),
+    } else {
+        None
     };
-    let table_exists = table.is_some();
-    let table_snapshot = table
-        .as_ref()
-        .map(|table| {
-            table
-                .snapshot()
-                .map_err(|e| DataFusionError::External(Box::new(e)))
-                .cloned()
-        })
-        .transpose()?;
+    let table_snapshot = match pinned {
+        Some(pinned) => Some(
+            open_delta_write_base_snapshot(
+                ctx,
+                table_url.clone(),
+                object_store,
+                lakehouse_planning_context,
+                pinned,
+                &mode,
+                delta_options.txn_app_id.as_deref(),
+                delta_options.txn_version,
+            )
+            .await?,
+        ),
+        None => {
+            let require_transactions = delta_options.txn_app_id.is_some();
+            let header_mode = if require_transactions {
+                HeaderLoadMode::AuthoritativeLogOnly
+            } else {
+                HeaderLoadMode::AllowChecksumFastPath
+            };
+            match open_delta_write_planning_snapshot(
+                ctx,
+                table_url.clone(),
+                object_store,
+                lakehouse_planning_context,
+                require_transactions,
+                header_mode,
+            )
+            .await
+            {
+                Ok(snapshot) => Some(snapshot),
+                Err(DeltaTableError::InvalidTableLocation(_))
+                | Err(DeltaTableError::FileNotFound(_)) => None,
+                Err(err) => return Err(DataFusionError::External(Box::new(err))),
+            }
+        }
+    };
+    let table_exists = table_snapshot.is_some();
+    if let (Some(snapshot), Some(app_id), Some(version)) = (
+        &table_snapshot,
+        &delta_options.txn_app_id,
+        delta_options.txn_version,
+    ) && snapshot
+        .transaction_version(app_id)?
+        .is_some_and(|recorded| recorded >= version)
+    {
+        return Ok(Arc::new(datafusion::physical_plan::empty::EmptyExec::new(
+            output.schema(),
+        )));
+    }
     let table_properties = table_properties.into_iter().collect::<HashMap<_, _>>();
-    let metadata_configuration = resolve_delta_metadata_configuration(&table_properties)
-        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    // New table declarations retain Sail's option aliases; an existing table's custom
+    // properties must not be reinterpreted when planning subsequent writes.
+    let metadata_configuration = if table_exists {
+        resolve_delta_metadata_configuration(&table_properties)
+    } else {
+        canonicalize_and_validate_table_properties(&table_properties)
+    }
+    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+
+    if !table_exists {
+        validate_delta_retention_properties(ctx.config(), &metadata_configuration)?;
+    }
 
     match mode {
         PhysicalSinkMode::ErrorIfExists if table_exists => {
@@ -797,7 +1005,7 @@ pub(crate) async fn plan_delta_write(
         }
         PhysicalSinkMode::IgnoreIfExists if table_exists => {
             return Ok(Arc::new(datafusion::physical_plan::empty::EmptyExec::new(
-                physical_input.schema(),
+                output.schema(),
             )));
         }
         _ => {}
@@ -895,11 +1103,13 @@ pub(crate) async fn plan_delta_write(
         None,
         table_exists,
     )
+    .with_output(output)
     .with_generation_expressions(extract_generation_expressions(Some(logical_schema)))
     .with_default_expressions(extract_default_expressions(Some(logical_schema)))
     .with_target_nullability(extract_target_nullability(Some(logical_schema)))
     .with_metadata_schema(extract_metadata_schema(Some(logical_schema)))
     .with_identity_columns(extract_identity_columns(Some(logical_schema)))
+    .with_identity_columns_to_track(identity_columns_to_track)
     .with_table_snapshot(table_snapshot)
     .with_lakehouse_table(lakehouse_table);
     let planner_ctx = PlannerContext::new(ctx, table_config);
@@ -909,25 +1119,23 @@ pub(crate) async fn plan_delta_write(
         .await
 }
 
-async fn open_delta_write_planning_table(
+async fn open_delta_write_planning_snapshot(
     ctx: &dyn Session,
     table_url: Url,
     object_store: Arc<dyn object_store::ObjectStore>,
     lakehouse_table: Option<&LakehouseExecutionContext>,
-) -> std::result::Result<DeltaTable, DeltaTableError> {
-    // Only partition columns and table existence are needed at planning time;
-    // skip replaying Add/Remove file actions unless a later physical plan needs them.
+    require_transactions: bool,
+    header_mode: HeaderLoadMode,
+) -> std::result::Result<Arc<DeltaSnapshot>, DeltaTableError> {
+    // Checksums may omit setTransactions. Replay the log for idempotent writes.
     let mut table_config = DeltaSnapshotConfig {
         require_files: false,
+        require_transactions,
         ..Default::default()
     };
-
+    let log_store =
+        create_logstore_with_object_store(object_store, table_url.clone(), StorageConfig)?;
     if let Some(lakehouse_table) = catalog_managed_commit_context(lakehouse_table) {
-        let log_store = create_logstore_with_object_store(
-            Arc::clone(&object_store),
-            table_url.clone(),
-            StorageConfig,
-        )?;
         table_config.catalog_managed_commits = load_catalog_managed_commits_for_snapshot(
             &ctx,
             lakehouse_table,
@@ -937,17 +1145,151 @@ async fn open_delta_write_planning_table(
         )
         .await
         .map_err(DeltaTableError::from)?;
-        let mut table = DeltaTable::new(log_store, table_config);
-        table.load().await?;
-        Ok(table)
+    }
+    let snapshot = match header_mode {
+        HeaderLoadMode::AllowChecksumFastPath => {
+            DeltaSnapshot::try_new(log_store.as_ref(), table_config, None, None).await?
+        }
+        HeaderLoadMode::AuthoritativeLogOnly => {
+            DeltaSnapshot::try_new_authoritative(log_store.as_ref(), table_config, None).await?
+        }
+    };
+    Ok(Arc::new(snapshot))
+}
+
+/// Authoritatively reloads the version of the table that the statement read, with the commits
+/// that the catalog ratified for the read. For blind appends when transaction actions are not
+/// required, if checkpoint log cleanup has already removed that version or an intervening commit
+/// on the same table with unchanged metadata and protocol, advances to the latest authoritative
+/// snapshot instead of failing. For other committing storage-managed write modes, fails cleanly
+/// at planning time if an intervening commit is missing so no orphan Parquet files are written.
+async fn open_delta_write_base_snapshot(
+    ctx: &dyn Session,
+    table_url: Url,
+    object_store: Arc<dyn object_store::ObjectStore>,
+    lakehouse_table: Option<&LakehouseExecutionContext>,
+    pinned: Arc<DeltaSnapshot>,
+    mode: &PhysicalSinkMode,
+    txn_app_id: Option<&str>,
+    txn_version: Option<i64>,
+) -> Result<Arc<DeltaSnapshot>> {
+    debug_assert!(matches!(
+        mode,
+        PhysicalSinkMode::Append
+            | PhysicalSinkMode::Overwrite
+            | PhysicalSinkMode::OverwriteIf { .. }
+            | PhysicalSinkMode::OverwritePartitions
+    ));
+    let is_append = matches!(mode, PhysicalSinkMode::Append);
+    let require_transactions = txn_app_id.is_some();
+    let table_config = DeltaSnapshotConfig {
+        require_files: false,
+        require_transactions,
+        catalog_managed_commits: pinned.load_config().catalog_managed_commits.clone(),
+        ..Default::default()
+    };
+    let log_store = create_logstore_with_object_store(
+        Arc::clone(&object_store),
+        table_url.clone(),
+        StorageConfig,
+    )?;
+
+    match reload_pinned_snapshot(&log_store, table_config, &pinned).await {
+        PinnedSnapshotReload::Matched(snapshot) => {
+            let already_executed = match (txn_app_id, txn_version) {
+                (Some(app_id), Some(version)) => snapshot
+                    .transaction_version(app_id)?
+                    .is_some_and(|recorded| recorded >= version),
+                _ => false,
+            };
+            // Storage-managed committing writes run WinningCommitSummary over
+            // (base_version + 1)..=latest. If non-atomic checkpoint cleanup deleted an
+            // intervening commit while keeping base_version, staying on base_version would
+            // write orphan Parquet files before failing at commit time. Catalog-managed
+            // tables do not use WinningCommitSummary (they refresh or compare against
+            // catalog latest_table_version directly).
+            if !already_executed && pinned.load_config().catalog_managed_commits.is_none() {
+                let contiguous =
+                    has_contiguous_commit_entries_after(log_store.as_ref(), snapshot.version())
+                        .await?;
+                if !contiguous {
+                    if is_append && !require_transactions {
+                        return advance_append_base_to_latest(
+                            ctx,
+                            table_url,
+                            object_store,
+                            lakehouse_table,
+                            &pinned,
+                            DeltaTableError::MissingVersion,
+                        )
+                        .await;
+                    }
+                    return Err(pinned_version_unavailable_error(
+                        &table_url,
+                        pinned.version(),
+                        Some(&DeltaTableError::MissingVersion),
+                    ));
+                }
+            }
+            Ok(snapshot)
+        }
+        PinnedSnapshotReload::Mismatched => Err(pinned_version_unavailable_error(
+            &table_url,
+            pinned.version(),
+            None,
+        )),
+        PinnedSnapshotReload::Unavailable(err) => {
+            if is_append && !require_transactions {
+                advance_append_base_to_latest(
+                    ctx,
+                    table_url,
+                    object_store,
+                    lakehouse_table,
+                    &pinned,
+                    err,
+                )
+                .await
+            } else {
+                Err(pinned_version_unavailable_error(
+                    &table_url,
+                    pinned.version(),
+                    Some(&err),
+                ))
+            }
+        }
+    }
+}
+
+async fn advance_append_base_to_latest(
+    ctx: &dyn Session,
+    table_url: Url,
+    object_store: Arc<dyn object_store::ObjectStore>,
+    lakehouse_table: Option<&LakehouseExecutionContext>,
+    pinned: &DeltaSnapshot,
+    cause: DeltaTableError,
+) -> Result<Arc<DeltaSnapshot>> {
+    let latest = open_delta_write_planning_snapshot(
+        ctx,
+        table_url.clone(),
+        object_store,
+        lakehouse_table,
+        false,
+        HeaderLoadMode::AuthoritativeLogOnly,
+    )
+    .await
+    .ok();
+    if let Some(latest) = latest
+        && latest.version() > pinned.version()
+        && latest.metadata() == pinned.metadata()
+        && latest.protocol() == pinned.protocol()
+    {
+        Ok(latest)
     } else {
-        open_table_with_object_store_and_table_config(
-            table_url,
-            object_store,
-            Default::default(),
-            table_config,
-        )
-        .await
+        Err(pinned_version_unavailable_error(
+            &table_url,
+            pinned.version(),
+            Some(&cause),
+        ))
     }
 }
 
@@ -1002,23 +1344,40 @@ impl DeltaLakeSource {
             .iter()
             .filter_map(|(k, v)| v.as_deref().map(|val| (k.as_str(), val)))
             .collect();
-        let validated_sets = canonicalize_and_validate_table_properties(set_pairs.iter().copied())
+        let allow_arbitrary_key = "spark.databricks.delta.allowArbitraryProperties.enabled";
+        let allow_arbitrary = ctx
+            .session_config()
+            .get_extension::<SessionConfigService>()
+            .map(|service| service.get_option(allow_arbitrary_key))
+            .transpose()?
+            .flatten()
+            .map(|value| {
+                value.to_ascii_lowercase().parse::<bool>().map_err(|_| {
+                    DataFusionError::Plan(format!("{allow_arbitrary_key} must be a boolean"))
+                })
+            })
+            .transpose()?
+            .unwrap_or(false);
+        let validated_sets =
+            crate::spec::properties::canonicalize_and_validate_alter_table_properties(
+                &set_pairs,
+                allow_arbitrary,
+            )
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
         let canonical_unsets: Vec<String> = unset_changes
             .iter()
-            .map(|(k, _)| {
-                route_table_property_key(k)
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| k.clone())
-            })
+            .map(|(key, _)| crate::spec::properties::canonicalize_alter_table_property_key(key))
             .collect();
+        validate_delta_retention_properties(ctx.session_config(), &validated_sets)?;
 
         let existing_config = snapshot.metadata().configuration().clone();
 
         // Enforce existence of UNSET keys unless `IF EXISTS` was specified.
         if !if_exists {
             for key in &canonical_unsets {
-                if !existing_config.contains_key(key) {
+                if !existing_config.contains_key(key)
+                    && !(key == "comment" && snapshot.metadata().description().is_some())
+                {
                     return plan_err!(
                         "cannot remove property '{key}' because it is not set on the table"
                     );
@@ -1029,15 +1388,50 @@ impl DeltaLakeSource {
         // Build new metadata by applying changes.
         let mut new_metadata = snapshot.metadata().clone();
         for (key, value) in &validated_sets {
-            new_metadata = new_metadata.add_config_key(key.clone(), value.clone());
+            if key == "comment" {
+                new_metadata = new_metadata
+                    .with_description(Some(value.clone()))
+                    .remove_config_key(key);
+            } else {
+                new_metadata = new_metadata.add_config_key(key.clone(), value.clone());
+            }
         }
         for key in &canonical_unsets {
+            if key == "comment" {
+                new_metadata = new_metadata.with_description(None);
+            }
             new_metadata = new_metadata.remove_config_key(key);
         }
 
+        let mode_key = "delta.columnMapping.mode";
+        if validated_sets.contains_key(mode_key) || canonical_unsets.iter().any(|k| k == mode_key) {
+            let old_mode = snapshot.effective_column_mapping_mode();
+            let new_mode = new_metadata
+                .configuration()
+                .get(mode_key)
+                .map(|value| ColumnMappingMode::try_from(value.as_str()))
+                .transpose()?
+                .unwrap_or_default();
+            if old_mode != new_mode {
+                if (old_mode, new_mode) != (ColumnMappingMode::None, ColumnMappingMode::Name) {
+                    return plan_err!(
+                        "Changing column mapping mode from {} to {} is not supported",
+                        old_mode.as_ref(),
+                        new_mode.as_ref()
+                    );
+                }
+                let schema =
+                    crate::schema::mapping::annotate_existing_schema(&new_metadata.parse_schema()?);
+                new_metadata = new_metadata.with_schema(&schema)?.add_config_key(
+                    "delta.columnMapping.maxColumnId".into(),
+                    compute_max_column_id(&schema).to_string(),
+                );
+            }
+        }
+
         // Derive the desired protocol from the new configuration and merge it with the
-        // existing protocol. We only ever upgrade: features already present on the table
-        // are preserved, and new feature requirements are added.
+        // existing protocol. Features already supported by the table are preserved;
+        // equivalent legacy protocol representations may use lower version numbers.
         let desired_protocol = protocol_for_metadata(&new_metadata)
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
         let desired_protocol = avoid_stable_type_widening_auto_upgrade_for_preview_tables(
@@ -1052,8 +1446,61 @@ impl DeltaLakeSource {
             &desired_protocol,
             &new_metadata,
         );
-        let (merged_protocol, protocol_upgraded) =
-            merge_protocol_for_upgrade(existing_protocol, &desired_protocol);
+        // Version properties request the corresponding implicit feature set, not metadata keys.
+        let reader_version = validated_sets
+            .get("delta.minReaderVersion")
+            .map(|value| value.parse::<i32>())
+            .transpose()
+            .map_err(|e| DataFusionError::External(Box::new(e)))?
+            .unwrap_or(existing_protocol.min_reader_version());
+        let writer_version = validated_sets
+            .get("delta.minWriterVersion")
+            .map(|value| value.parse::<i32>())
+            .transpose()
+            .map_err(|e| DataFusionError::External(Box::new(e)))?
+            .unwrap_or(existing_protocol.min_writer_version());
+        // Validate the requested pair before merging can hide an invalid reader/writer dependency.
+        if reader_version >= 3 && writer_version < 7 {
+            return plan_err!("minReaderVersion 3 requires minWriterVersion 7");
+        }
+        let version_requirements = Protocol::new(
+            reader_version,
+            writer_version,
+            (reader_version >= 3).then(Vec::new),
+            (writer_version >= 7).then(Vec::new),
+        );
+        let merged_protocol = existing_protocol
+            .merge_upgrade_requirements(&version_requirements)
+            .merge_upgrade_requirements(&desired_protocol);
+        let has_protocol_request = validated_sets.keys().any(|key| {
+            matches!(
+                key.as_str(),
+                "delta.minReaderVersion" | "delta.minWriterVersion"
+            ) || key.starts_with("delta.feature.")
+        });
+        let merged_protocol = if has_protocol_request {
+            merged_protocol.normalize_for_alter()
+        } else {
+            merged_protocol
+        };
+        crate::transaction::PROTOCOL
+            .can_write_to_protocol(&merged_protocol)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let protocol_upgraded = merged_protocol != *existing_protocol;
+        let protocol_keys: Vec<_> = new_metadata
+            .configuration()
+            .keys()
+            .filter(|key| {
+                matches!(
+                    key.as_str(),
+                    "delta.minReaderVersion" | "delta.minWriterVersion"
+                ) || key.to_ascii_lowercase().starts_with("delta.feature.")
+            })
+            .cloned()
+            .collect();
+        for key in protocol_keys {
+            new_metadata = new_metadata.remove_config_key(&key);
+        }
 
         let mut actions: Vec<CommitAction> = Vec::new();
         if protocol_upgraded {
@@ -1090,9 +1537,8 @@ impl DeltaLakeSource {
         path: &str,
         name: &str,
         expression: &str,
+        commit_properties: CommitProperties,
     ) -> Result<()> {
-        use crate::transaction::CommitBuilder;
-
         let url = parse_location_to_url(path)?;
         let object_store = runtime_env
             .object_store_registry
@@ -1145,7 +1591,7 @@ impl DeltaLakeSource {
         }
         actions.push(CommitAction::Metadata(new_metadata));
 
-        CommitBuilder::default()
+        CommitBuilder::from(commit_properties)
             .with_actions(actions)
             .build(
                 Some(snapshot),
@@ -1535,11 +1981,38 @@ pub(crate) fn avoid_stable_type_widening_auto_upgrade_for_preview_tables(
         .keys()
         .any(|key| key.eq_ignore_ascii_case("delta.feature.typeWidening"));
 
-    if existing_supports_preview && !stable_explicitly_requested {
+    let desired = if existing_supports_preview && !stable_explicitly_requested {
         protocol_without_feature(desired, TableFeature::TypeWidening)
     } else {
         desired.clone()
+    };
+    preserve_existing_variant_features(existing, &desired, configuration)
+}
+
+fn preserve_existing_variant_features(
+    existing: &Protocol,
+    desired: &Protocol,
+    configuration: &HashMap<String, String>,
+) -> Protocol {
+    let explicitly_requested = |feature: &str| {
+        configuration
+            .keys()
+            .any(|key| key.eq_ignore_ascii_case(feature))
+    };
+    let mut desired = desired.clone();
+    if existing.has_reader_feature(&TableFeature::VariantTypePreview)
+        && !explicitly_requested("delta.feature.variantType")
+        && !explicitly_requested("delta.feature.variantShredding")
+    {
+        desired = protocol_without_feature(&desired, TableFeature::VariantType);
     }
+    // Existing stable shredding must not acquire the default preview feature on metadata updates.
+    if existing.has_reader_feature(&TableFeature::VariantShredding)
+        && !explicitly_requested("delta.feature.variantShredding-preview")
+    {
+        desired = protocol_without_feature(&desired, TableFeature::VariantShreddingPreview);
+    }
+    desired
 }
 
 fn append_only_protocol_for_existing_table(
@@ -1601,12 +2074,11 @@ pub(crate) fn parse_location_to_url(path: &str) -> Result<Url> {
 }
 
 impl DeltaLakeSource {
-    pub async fn parse_table_url(ctx: &dyn Session, paths: Vec<String>) -> Result<Url> {
-        let mut urls = resolve_listing_urls(ctx, paths.clone()).await?;
-        match (urls.pop(), urls.is_empty()) {
-            (Some(path), true) => Ok(<ListingTableUrl as AsRef<Url>>::as_ref(&path).clone()),
-            _ => plan_err!("expected a single path for Delta table sink: {paths:?}"),
-        }
+    pub async fn parse_table_url(_ctx: &dyn Session, mut paths: Vec<String>) -> Result<Url> {
+        let Some(path) = paths.pop().filter(|_| paths.is_empty()) else {
+            return plan_err!("expected a single path for Delta table sink");
+        };
+        resolve_table_url(path)
     }
 }
 
@@ -1675,6 +2147,43 @@ fn delta_create_table_identity_columns(
         .collect()
 }
 
+fn validate_delta_retention_properties(
+    config: &SessionConfig,
+    properties: &HashMap<String, String>,
+) -> Result<()> {
+    if !properties.contains_key("delta.logRetentionDuration")
+        && !properties.contains_key("delta.deletedFileRetentionDuration")
+    {
+        return Ok(());
+    }
+    let key =
+        "spark.databricks.delta.vacuum.enforceDeletedFileAndLogRetentionDurationCompatibility";
+    let enabled = config
+        .get_extension::<SessionConfigService>()
+        .map(|service| service.get_option(key))
+        .transpose()?
+        .flatten()
+        .map(|value| {
+            value
+                .to_ascii_lowercase()
+                .parse::<bool>()
+                .map_err(|_| DataFusionError::Plan(format!("{key} must be a boolean")))
+        })
+        .transpose()?
+        .unwrap_or(true);
+    // Delta validates the supplied properties, using defaults for omitted keys.
+    let properties = TableProperties::from(properties.iter());
+    if enabled
+        && properties.log_retention_duration().as_millis()
+            < properties.deleted_file_retention_duration().as_millis()
+    {
+        return plan_err!(
+            "delta.logRetentionDuration must be greater than or equal to delta.deletedFileRetentionDuration"
+        );
+    }
+    Ok(())
+}
+
 fn delta_create_table_metadata_configuration(
     properties: Vec<(String, String)>,
 ) -> crate::spec::DeltaResult<HashMap<String, String>> {
@@ -1682,7 +2191,7 @@ fn delta_create_table_metadata_configuration(
         .into_iter()
         .filter(|(key, _)| !key.starts_with("option."))
         .collect::<HashMap<_, _>>();
-    resolve_delta_metadata_configuration(&table_properties)
+    canonicalize_and_validate_table_properties(&table_properties)
 }
 
 fn delta_catalog_managed_create_table_properties(
@@ -1749,7 +2258,7 @@ fn extract_generation_expressions(logical_schema: Option<&DFSchema>) -> HashMap<
         .fields()
         .iter()
         .filter_map(|field| {
-            ColumnFeatures::from_map(field.metadata())
+            ColumnFeatures::from_field(field)
                 .generation_expression()
                 .map(|expr| (field.name().clone(), expr))
         })
@@ -1764,7 +2273,7 @@ fn extract_default_expressions(logical_schema: Option<&DFSchema>) -> HashMap<Str
         .fields()
         .iter()
         .filter_map(|field| {
-            ColumnFeatures::from_map(field.metadata())
+            ColumnFeatures::from_field(field)
                 .current_default()
                 .map(|expr| (field.name().clone(), expr))
         })
@@ -1795,7 +2304,7 @@ fn extract_metadata_schema(logical_schema: Option<&DFSchema>) -> Option<SchemaRe
         .fields()
         .iter()
         .map(|field| {
-            let features = ColumnFeatures::from_map(field.metadata());
+            let features = ColumnFeatures::from_field(field);
             let mut metadata = field.metadata().clone();
             if features.is_not_null_constraint() {
                 changed = true;
@@ -1823,7 +2332,7 @@ fn extract_identity_columns(
         .fields()
         .iter()
         .filter_map(|field| {
-            ColumnFeatures::from_map(field.metadata())
+            ColumnFeatures::from_field(field)
                 .identity()
                 .map(|identity| (field.name().clone(), identity))
         })
@@ -1833,11 +2342,21 @@ fn extract_identity_columns(
 fn resolve_delta_metadata_configuration(
     table_properties: &HashMap<String, String>,
 ) -> crate::spec::DeltaResult<HashMap<String, String>> {
-    canonicalize_and_validate_table_properties(
+    // Explicit option aliases are canonicalized by the splitter; metadata's custom keys are literal.
+    let is_delta_property = |key: &str| key.to_ascii_lowercase().starts_with("delta.");
+    let mut configuration = canonicalize_and_validate_table_properties(
         table_properties
             .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str())),
-    )
+            .filter(|(key, _)| is_delta_property(key))
+            .map(|(key, value)| (key.as_str(), value.as_str())),
+    )?;
+    configuration.extend(
+        table_properties
+            .iter()
+            .filter(|(key, _)| !is_delta_property(key))
+            .map(|(key, value)| (key.clone(), value.clone())),
+    );
+    Ok(configuration)
 }
 
 pub fn split_delta_write_options_and_table_properties(
@@ -1869,7 +2388,9 @@ pub fn split_delta_write_options_and_table_properties(
                         return plan_err!(
                             "Delta table property `{CATALOG_TABLE_OPTION}` is reserved for internal use"
                         );
-                    } else if let Some(property_key) = route_table_property_key(&key) {
+                    } else if key.to_ascii_lowercase().starts_with("delta.") {
+                        let property_key =
+                            crate::spec::properties::canonicalize_alter_table_property_key(&key);
                         table_properties.insert(property_key, value);
                     } else if key.starts_with("option.") {
                         // Write option from the OPTIONS clause; keep in clean items
@@ -1895,7 +2416,48 @@ pub fn split_delta_write_options_and_table_properties(
 
 #[cfg(test)]
 mod tests {
+    use datafusion_common::ScalarValue;
+    use datafusion_expr::{col, lit};
+
     use super::*;
+
+    #[test]
+    fn replace_where_selects_only_column_bearing_conjuncts() {
+        let column = col("p").eq(lit(1));
+        let null = lit(ScalarValue::Boolean(None));
+        for (expr, expected) in [
+            (lit(true), vec![]),
+            (lit(false), vec![]),
+            (null.clone(), vec![]),
+            (column.clone().and(lit(false)), vec![column.clone()]),
+            (lit(false).and(column.clone()), vec![column.clone()]),
+            (column.clone().and(null.clone()), vec![column.clone()]),
+            (
+                column.clone().or(null.clone()),
+                vec![column.clone().or(null)],
+            ),
+            (
+                column.clone().and(col("v").gt(lit(0))),
+                vec![column, col("v").gt(lit(0))],
+            ),
+        ] {
+            let condition = ExprWithSource::new(expr, Some("original predicate".to_string()));
+            let constraints = replace_where_constraints(&condition);
+            assert_eq!(
+                constraints
+                    .iter()
+                    .map(|c| c.expr.clone())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            assert!(
+                constraints
+                    .iter()
+                    .all(|c| c.expression == "original predicate"
+                        && c.violation == DeltaConstraintViolation::ReplaceWhere)
+            );
+        }
+    }
 
     #[test]
     fn test_split_delta_write_options_and_table_properties() -> Result<()> {
@@ -2132,5 +2694,74 @@ mod tests {
 
         assert!(adjusted.has_reader_feature(&TableFeature::TypeWidening));
         assert!(adjusted.has_writer_feature(&TableFeature::TypeWidening));
+    }
+
+    #[test]
+    fn delta_selects_table_version_matches_read_options() {
+        let source = DeltaLakeSource;
+        let opts = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        assert!(source.selects_table_version(&opts(&[("versionAsOf", "0")])));
+        assert!(source.selects_table_version(&opts(&[("timestampAsOf", "2025-01-01 00:00:00")])));
+        assert!(source.selects_table_version(&opts(&[
+            ("readChangeFeed", "1"),
+            ("startingVersion", "0"),
+            ("endingVersion", "2"),
+        ])));
+        assert!(!source.selects_table_version(&opts(&[("versionAsOf", "")])));
+        assert!(!source.selects_table_version(&opts(&[("timestampAsOf", "")])));
+        assert!(
+            !source.selects_table_version(&opts(&[("versionAsOf", "0"), ("version_as_of", ""),]))
+        );
+        assert!(!source.selects_table_version(&opts(&[
+            ("readChangeFeed", "true"),
+            ("startingVersion", "0"),
+            ("endingVersion", ""),
+        ])));
+        assert!(!source.selects_table_version(&opts(&[
+            ("readChangeFeed", "true"),
+            ("startingVersion", "0"),
+            ("endingVersion", "2"),
+            ("ending_version", ""),
+        ])));
+        assert!(!source.selects_table_version(&opts(&[
+            ("readChangeFeed", "true"),
+            ("endingVersion", "2"),
+            ("readChangeFeed", "false"),
+        ])));
+    }
+
+    #[test]
+    fn delta_pins_snapshot_matches_read_options() {
+        let source = DeltaLakeSource;
+        let opts = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        assert!(source.pins_snapshot(&opts(&[])));
+        assert!(source.pins_snapshot(&opts(&[("metadataAsDataRead", "true")])));
+        assert!(source.pins_snapshot(&opts(&[("versionAsOf", "")])));
+        assert!(source.pins_snapshot(&opts(&[("timestampAsOf", "")])));
+        assert!(source.pins_snapshot(&opts(&[("readChangeFeed", "false")])));
+        assert!(source.pins_snapshot(&opts(&[
+            ("readChangeFeed", "true"),
+            ("read_change_feed", "false"),
+        ])));
+        assert!(!source.pins_snapshot(&opts(&[("versionAsOf", "0")])));
+        assert!(!source.pins_snapshot(&opts(&[("timestampAsOf", "2025-01-01 00:00:00")])));
+        assert!(!source.pins_snapshot(&opts(&[
+            ("readChangeFeed", "true"),
+            ("startingVersion", "0"),
+        ])));
+        assert!(
+            !source.pins_snapshot(&opts(&[("readChangeFeed", "1"), ("startingVersion", "0"),]))
+        );
+        assert!(!source.pins_snapshot(&opts(&[("versionAsOf", "not-an-int")])));
     }
 }

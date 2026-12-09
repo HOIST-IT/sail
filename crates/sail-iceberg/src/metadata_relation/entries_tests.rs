@@ -167,6 +167,7 @@ async fn plan(ctx: &SessionContext, url: &Url, id: i64) -> Result<Arc<dyn Execut
                 bucket_by: None,
                 sort_order: vec![],
                 read_case_sensitive: false,
+                snapshot_pins: None,
             },
             LakeRelation::new(
                 "entries",

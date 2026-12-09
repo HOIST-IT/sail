@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::SchemaRef;
@@ -8,6 +10,8 @@ use sail_common_datafusion::datasource::MergeCapableSource;
 use crate::DeltaResult;
 use crate::datasource::{DeltaScanConfig, df_logical_schema, get_pushdown_filters};
 use crate::delta_log::LogStoreRef;
+use crate::schema::attach_column_mapping_metadata;
+use crate::spec::ColumnMappingMode;
 use crate::table::DeltaSnapshot;
 
 #[derive(Clone, Default)]
@@ -40,6 +44,8 @@ pub struct DeltaTableSource {
     config: DeltaScanConfig,
     schema: SchemaRef,
     file_selection: DeltaFileSelection,
+    /// Necessary conditions for candidate files, never pushed into Parquet.
+    pub(crate) file_predicates: Vec<Expr>,
 }
 
 #[derive(Debug, Clone)]
@@ -79,9 +85,18 @@ impl DeltaTableSource {
     pub fn try_new(
         snapshot: Arc<DeltaSnapshot>,
         log_store: LogStoreRef,
-        config: DeltaScanConfig,
+        mut config: DeltaScanConfig,
     ) -> DeltaResult<Self> {
         snapshot.ensure_data_read_supported()?;
+        // Logical and physical scans must expose the same column mapping metadata.
+        if let Some(requested) = config.schema.as_ref()
+            && snapshot.effective_column_mapping_mode() != ColumnMappingMode::None
+        {
+            config.schema = Some(Arc::new(attach_column_mapping_metadata(
+                requested.as_ref(),
+                snapshot.schema(),
+            )));
+        }
         let schema = df_logical_schema(
             snapshot.as_ref(),
             &config.file_column_name,
@@ -96,6 +111,7 @@ impl DeltaTableSource {
             config,
             schema,
             file_selection: DeltaFileSelection::Snapshot,
+            file_predicates: vec![],
         })
     }
 
@@ -170,6 +186,7 @@ impl MergeCapableSource for DeltaTableSource {
         )
         .map_err(|e| datafusion::common::DataFusionError::External(Box::new(e)))?;
         new_source.file_selection = self.file_selection.clone();
+        new_source.file_predicates = self.file_predicates.clone();
         Ok(Arc::new(new_source))
     }
 
@@ -187,6 +204,7 @@ impl MergeCapableSource for DeltaTableSource {
         )
         .map_err(|e| datafusion::common::DataFusionError::External(Box::new(e)))?;
         new_source.file_selection = self.file_selection.clone();
+        new_source.file_predicates = self.file_predicates.clone();
         Ok(Arc::new(new_source))
     }
 }

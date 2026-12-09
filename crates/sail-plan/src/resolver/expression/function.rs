@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use arrow::datatypes::DataType;
 use datafusion_common::DFSchemaRef;
 use datafusion_expr::expr::ScalarFunction;
@@ -11,6 +13,7 @@ use sail_common_datafusion::session::plan::PlanService;
 use sail_common_datafusion::utils::items::ItemTaker;
 use sail_function::scalar::explode::Explode;
 use sail_function::scalar::multi_expr::MultiExpr;
+use sail_function::scalar::vector::norm::VectorNorm;
 use sail_python_udf::udf::pyspark_unresolved_udf::PySparkUnresolvedUDF;
 
 use crate::error::{PlanError, PlanResult};
@@ -21,7 +24,9 @@ use crate::function::{
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::NamedExpr;
 use crate::resolver::expression::lambda::is_spec_lambda_argument;
-use crate::resolver::expression::predicate::coerce_timestamp_string_predicate;
+use crate::resolver::expression::predicate::{
+    coerce_ansi_float_widening, coerce_comparison_predicate, coerce_conditional_values,
+};
 use crate::resolver::function::PythonUdf;
 use crate::resolver::state::PlanResolverState;
 
@@ -77,7 +82,8 @@ impl PlanResolver<'_> {
 
         let canonical_function_name = function_name.to_ascii_lowercase();
         let catalog_manager = self.ctx.extension::<CatalogManager>()?;
-        if let Some(udf) = catalog_manager.get_function(&canonical_function_name)?
+        let registered = catalog_manager.get_function(&canonical_function_name)?;
+        if let Some(udf) = &registered
             && udf.inner().is::<PySparkUnresolvedUDF>()
         {
             state.config_mut().arrow_allow_large_var_types = true;
@@ -117,7 +123,8 @@ impl PlanResolver<'_> {
 
         // FIXME: `is_user_defined_function` is always false,
         //   so we need to check UDFs before built-in functions.
-        let func = match catalog_manager.get_function(&canonical_function_name)? {
+        let is_builtin = registered.is_none();
+        let func = match registered {
             Some(udf) => {
                 if ignore_nulls.is_some() || filter.is_some() || order_by.is_some() {
                     return Err(PlanError::invalid("invalid scalar function clause"));
@@ -243,7 +250,9 @@ impl PlanResolver<'_> {
                 }
             }
         };
-        let func = coerce_timestamp_string_predicate(func, schema, &self.config)?;
+        let func = coerce_comparison_predicate(func, schema, &self.config)?;
+        let func = coerce_ansi_float_widening(func, schema, &self.config)?;
+        let func = coerce_conditional_values(func, schema)?;
 
         // DataFusion lambda variables carry no type until resolved against the schema.
         // Sail bypasses the DataFusion SQL planner, so resolution happens here — but
@@ -259,7 +268,7 @@ impl PlanResolver<'_> {
         // When `COUNT(DISTINCT *)` is used, expand the wildcard display names
         // to individual column names so the output header matches Spark JVM behavior
         // (e.g., `count(DISTINCT a, b, c)` instead of `count(DISTINCT *)`).
-        let argument_display_names =
+        let mut argument_display_names =
             if is_distinct && argument_display_names.iter().any(|n| n == "*") {
                 schema
                     .columns()
@@ -276,6 +285,22 @@ impl PlanResolver<'_> {
             } else {
                 argument_display_names
             };
+        // Spark renders the microsecond overload as its zero-argument expression.
+        if is_builtin
+            && matches!(
+                canonical_function_name.as_str(),
+                "current_timestamp" | "now" | "localtimestamp"
+            )
+        {
+            argument_display_names.clear();
+        }
+        // Only the built-in norm displays its default degree, not same-named UDFs.
+        if let Expr::ScalarFunction(function) = &func
+            && function.func.inner().is::<VectorNorm>()
+            && function.args.len() == 1
+        {
+            argument_display_names.push("2.0".to_string());
+        }
         let service = self.ctx.extension::<PlanService>()?;
         // A single-field inline uses the scalar rewrite path, so preserve its
         // default field name here. Explicit aliases are applied by the caller.

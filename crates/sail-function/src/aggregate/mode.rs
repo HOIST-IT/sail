@@ -1,8 +1,10 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileComment: Credit: https://github.com/datafusion-contrib/datafusion-functions-extra/blob/5fa184df2589f09e90035c5e6a0d2c88c57c298a/src/mode.rs
+
 use std::fmt::Debug;
 use std::hash::Hash;
 use std::sync::Arc;
 
-/// [Credit]: <https://github.com/datafusion-contrib/datafusion-functions-extra/blob/5fa184df2589f09e90035c5e6a0d2c88c57c298a/src/mode.rs>
 use datafusion::arrow::array::{
     Array, ArrayAccessor, ArrayIter, ArrayRef, ArrowPrimitiveType, AsArray,
 };
@@ -23,7 +25,7 @@ use datafusion::scalar::ScalarValue;
 
 use super::utils::get_scalar_value;
 
-/// The `ModeFunction` calculates the mode (most frequent value) from a set of values.
+/// The `Mode` calculates the mode (most frequent value) from a set of values.
 ///
 /// - Null values are ignored during the calculation.
 /// - If multiple values have the same frequency, the MAX value with the highest frequency is returned.
@@ -33,25 +35,25 @@ use super::utils::get_scalar_value;
 ///   resolver into the `"lowest"` (ascending) / `"highest"` (descending) tie-break
 ///   sentinels as the second argument; see [`TieBreak`].
 #[derive(PartialEq, Eq, Hash)]
-pub struct ModeFunction {
+pub struct Mode {
     signature: Signature,
 }
 
-impl Debug for ModeFunction {
+impl Debug for Mode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ModeFunction")
+        f.debug_struct("Mode")
             .field("signature", &self.signature)
             .finish()
     }
 }
 
-impl Default for ModeFunction {
+impl Default for Mode {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl ModeFunction {
+impl Mode {
     pub fn new() -> Self {
         Self {
             signature: Signature::variadic_any(Volatility::Immutable),
@@ -59,7 +61,7 @@ impl ModeFunction {
     }
 }
 
-impl AggregateUDFImpl for ModeFunction {
+impl AggregateUDFImpl for Mode {
     fn name(&self) -> &str {
         "mode"
     }
@@ -236,7 +238,9 @@ fn resolve_tie_break(args: &AccumulatorArgs) -> Result<TieBreak> {
     }
 }
 
-/// [Credit]: <https://github.com/datafusion-contrib/datafusion-functions-extra/blob/5fa184df2589f09e90035c5e6a0d2c88c57c298a/src/common/mode/native.rs>
+// SPDX-SnippetBegin
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-SnippetComment: Credit: https://github.com/datafusion-contrib/datafusion-functions-extra/blob/5fa184df2589f09e90035c5e6a0d2c88c57c298a/src/common/mode/native.rs#L31-L256
 #[derive(Debug)]
 pub struct PrimitiveModeAccumulator<T>
 where
@@ -279,6 +283,29 @@ where
         }
 
         Ok(())
+    }
+
+    fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        if values.is_empty() {
+            return Ok(());
+        }
+        let arr = as_primitive_array::<T>(&values[0])?;
+
+        for value in arr.iter().flatten() {
+            if let Some(count) = self.value_counts.get_mut(&value) {
+                *count -= 1;
+                // Remove values with a zero count so that they are never returned as the mode.
+                if *count <= 0 {
+                    self.value_counts.remove(&value);
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn supports_retract_batch(&self) -> bool {
+        true
     }
 
     fn evaluate(&mut self) -> Result<ScalarValue> {
@@ -415,6 +442,31 @@ where
         Ok(())
     }
 
+    fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        if values.is_empty() {
+            return Ok(());
+        }
+
+        let arr = as_primitive_array::<T>(&values[0])?;
+
+        for value in arr.iter().flatten() {
+            let key = Hashable(value);
+            if let Some(count) = self.value_counts.get_mut(&key) {
+                *count -= 1;
+                // Remove values with a zero count so that they are never returned as the mode.
+                if *count <= 0 {
+                    self.value_counts.remove(&key);
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn supports_retract_batch(&self) -> bool {
+        true
+    }
+
     fn evaluate(&mut self) -> Result<ScalarValue> {
         let mut max_value: Option<T::Native> = None;
         let mut max_count: i64 = 0;
@@ -510,8 +562,11 @@ where
         Ok(())
     }
 }
+// SPDX-SnippetEnd
 
-/// [Credit]: <https://github.com/datafusion-contrib/datafusion-functions-extra/blob/5fa184df2589f09e90035c5e6a0d2c88c57c298a/src/common/mode/bytes.rs>
+// SPDX-SnippetBegin
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-SnippetComment: Credit: https://github.com/datafusion-contrib/datafusion-functions-extra/blob/5fa184df2589f09e90035c5e6a0d2c88c57c298a/src/common/mode/bytes.rs#L31-L155
 #[derive(Debug)]
 pub struct BytesModeAccumulator {
     value_counts: HashMap<String, i64>,
@@ -541,6 +596,21 @@ impl BytesModeAccumulator {
             }
         }
     }
+
+    fn retract_counts<'a, V>(&mut self, array: V)
+    where
+        V: ArrayAccessor<Item = &'a str>,
+    {
+        for value in ArrayIter::new(array).flatten() {
+            if let Some(count) = self.value_counts.get_mut(value) {
+                *count -= 1;
+                // Remove values with a zero count so that they are never returned as the mode.
+                if *count <= 0 {
+                    self.value_counts.remove(value);
+                }
+            }
+        }
+    }
 }
 
 impl Accumulator for BytesModeAccumulator {
@@ -561,6 +631,29 @@ impl Accumulator for BytesModeAccumulator {
         };
 
         Ok(())
+    }
+
+    fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        if values.is_empty() {
+            return Ok(());
+        }
+
+        match &self.data_type {
+            DataType::Utf8View => {
+                let array = values[0].as_string_view();
+                self.retract_counts(array);
+            }
+            _ => {
+                let array = values[0].as_string::<i32>();
+                self.retract_counts(array);
+            }
+        };
+
+        Ok(())
+    }
+
+    fn supports_retract_batch(&self) -> bool {
+        true
     }
 
     fn evaluate(&mut self) -> Result<ScalarValue> {
@@ -651,7 +744,11 @@ impl Accumulator for BytesModeAccumulator {
         Ok(())
     }
 }
+// SPDX-SnippetEnd
 
+// SPDX-SnippetBegin
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-SnippetComment: Credit: https://github.com/datafusion-contrib/datafusion-functions-extra/blob/5fa184df2589f09e90035c5e6a0d2c88c57c298a/src/common/mode/bytes.rs#L157-L302
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -804,3 +901,4 @@ mod tests {
         Ok(())
     }
 }
+// SPDX-SnippetEnd

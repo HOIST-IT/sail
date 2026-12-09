@@ -1,25 +1,59 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use bytes::Bytes;
 use datafusion_common::{DataFusionError, Result, internal_err};
 use object_store::ObjectStoreExt;
 use object_store::path::Path;
+use sail_common_datafusion::error::CommitStateUnknownError;
+use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::io::StoreContext;
 use crate::spec::snapshots::MAIN_BRANCH;
 use crate::spec::{MetadataLog, SnapshotLog, TableMetadata, TableUpdate};
 use crate::table::metadata_loader::{
-    encode_metadata_file, metadata_file_extension_from_properties, table_metadata_location,
-    write_version_hint,
+    MetadataFileCodec, encode_metadata_file, table_metadata_location, write_version_hint,
 };
-use crate::utils::metadata::{
-    ExistingMetadataFile, commit_state_unknown, failed_metadata_write, metadata_file_location,
-    metadata_files_for_version, reconcile_existing_metadata_file,
-};
+use crate::utils::metadata::metadata_files_for_version;
+
+/// Captured before changing candidate properties; never recomputed from a newer current version.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub(crate) struct BaseMetadataCodec(MetadataFileCodec);
+
+impl BaseMetadataCodec {
+    pub(crate) fn capture(base: Option<&TableMetadata>) -> Result<Self> {
+        Ok(Self(match base {
+            Some(base) => MetadataFileCodec::from_properties(&base.properties)?,
+            None => MetadataFileCodec::None,
+        }))
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(crate) enum MetadataFileStyle {
-    Versioned,
+    // All participating Sail writers from the same immutable base contend on one key.
+    Versioned(BaseMetadataCodec),
     Unique,
+}
+
+impl MetadataFileStyle {
+    /// A pointer error cannot make already discoverable versioned metadata retryable.
+    pub(crate) fn catalog_publication_error(
+        self,
+        path: &str,
+        error: DataFusionError,
+    ) -> DataFusionError {
+        if matches!(self, Self::Unique)
+            || matches!(&error, DataFusionError::External(source)
+                if source.is::<CommitStateUnknownError>())
+        {
+            return error;
+        }
+        DataFusionError::External(Box::new(CommitStateUnknownError::with_source(
+            format!("created {path} but could not update the catalog pointer"),
+            error,
+        )))
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -48,13 +82,15 @@ impl MetadataFileCommit {
         let json = metadata
             .to_json()
             .map_err(|error| DataFusionError::External(Box::new(error)))?;
-        let extension = metadata_file_extension_from_properties(&metadata.properties)?;
+        // Validate the requested codec even when its physical encoding takes effect later.
+        let requested_codec = MetadataFileCodec::from_properties(&metadata.properties)?;
         let (file, version_hint) = match style {
-            MetadataFileStyle::Versioned => (
-                format!("metadata/v{version}{extension}"),
+            MetadataFileStyle::Versioned(base) => (
+                format!("metadata/v{version}{}", base.0.file_extension()),
                 version.to_string(),
             ),
             MetadataFileStyle::Unique => {
+                let extension = requested_codec.file_extension();
                 let name = format!("{version:05}-{}{extension}", uuid::Uuid::new_v4());
                 (format!("metadata/{name}"), name)
             }
@@ -72,23 +108,36 @@ impl MetadataFileCommit {
         })
     }
 
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
     pub(crate) fn location(&self) -> &str {
         &self.location
     }
 
-    /// The metadata file path relative to the table location.
-    pub(crate) fn file(&self) -> &str {
-        self.path.as_ref()
+    /// Only definite conflicts may be retried; other errors can leave publication uncertain.
+    pub(crate) async fn write(&self, store: &StoreContext) -> Result<MetadataWriteOutcome> {
+        self.write_replacement(store).await
     }
 
-    /// Only definite conflicts may be retried.
-    ///
-    /// A versioned file publishes the commit as soon as it exists, so once its write may
-    /// have been sent, every error is an unknown commit state and nothing is removed. A
-    /// uniquely named file is published only by a later catalog pointer update, which the
-    /// caller never sends after an error, so a put error other than `AlreadyExists` is a
-    /// plain error for it.
-    pub(crate) async fn write(&self, store: &StoreContext) -> Result<MetadataWriteOutcome> {
+    /// Failures here are definitely unpublished: no metadata PUT has been attempted.
+    pub(crate) async fn replacement_version_exists(&self, store: &StoreContext) -> Result<bool> {
+        // Catalog pointer publication, not directory discovery, orders unique metadata files.
+        if matches!(self.style, MetadataFileStyle::Unique) {
+            return Ok(false);
+        }
+        Ok(!metadata_files_for_version(store, self.version)
+            .await?
+            .is_empty())
+    }
+
+    /// Call after the separate preflight, marking publication started immediately before this.
+    /// Never delete a version after it may have become visible.
+    pub(crate) async fn write_replacement(
+        &self,
+        store: &StoreContext,
+    ) -> Result<MetadataWriteOutcome> {
         match store
             .prefixed
             .put_opts(
@@ -102,66 +151,66 @@ impl MetadataFileCommit {
             .await
         {
             Ok(_) => {}
-            // A retried put whose first attempt landed reports its own file as existing. The
-            // file is read back before the write is treated as a lost race, and an unreadable
-            // file fails as an unknown commit state so that the caller removes nothing.
-            Err(error @ object_store::Error::AlreadyExists { .. }) => {
-                match reconcile_existing_metadata_file(store, &self.path, &self.bytes).await? {
-                    ExistingMetadataFile::Written => {
-                        log::warn!(
-                            "Metadata file {} for version {} was reported as existing but holds \
-                             the bytes this commit sent, so the write landed: {error}",
-                            self.path,
-                            self.version
-                        );
-                    }
-                    ExistingMetadataFile::Concurrent => {
+            Err(error) => {
+                // An internal retry can return AlreadyExists after the first PUT succeeded.
+                // Only exact-object readback can resolve that lost acknowledgement.
+                let observed = match store.prefixed.get(&self.path).await {
+                    Ok(object) => object.bytes().await.ok(),
+                    Err(_) => None,
+                };
+                match observed {
+                    Some(bytes) if bytes == self.bytes => {}
+                    Some(_) if matches!(error, object_store::Error::AlreadyExists { .. }) => {
                         return Ok(MetadataWriteOutcome::Conflict);
                     }
-                }
-            }
-            Err(error) => {
-                return Err(match self.style {
-                    MetadataFileStyle::Versioned => failed_metadata_write(store, &self.path, error),
-                    MetadataFileStyle::Unique => DataFusionError::External(Box::new(error)),
-                });
-            }
-        }
-        if matches!(self.style, MetadataFileStyle::Versioned) {
-            let version_files = match metadata_files_for_version(store, self.version).await {
-                Ok(files) => files,
-                Err(error) => {
-                    return Err(commit_state_unknown(format!(
-                        "Iceberg metadata file {} was written, and listing metadata version {} \
-                         to check for a concurrent writer failed: {error}; no files were removed",
-                        metadata_file_location(store, &self.path),
-                        self.version
-                    )));
-                }
-            };
-            let concurrent_files = version_files
-                .iter()
-                .filter(|file| *file != self.path.as_ref())
-                .map(|file| metadata_file_location(store, &Path::from(file.as_str())).to_string())
-                .collect::<Vec<_>>();
-            if !concurrent_files.is_empty() {
-                match store.prefixed.delete(&self.path).await {
-                    Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
-                    Err(error) => {
-                        return Err(commit_state_unknown(format!(
-                            "Iceberg metadata file {} was written beside {} for metadata \
-                             version {}, and removing it failed: {error}; no other files were \
-                             removed",
-                            metadata_file_location(store, &self.path),
-                            concurrent_files.join(", "),
-                            self.version
-                        )));
+                    // A missing object after a failed PUT is not proof of non-publication.
+                    _ => {
+                        return Err(match self.style {
+                            MetadataFileStyle::Versioned(_) => DataFusionError::External(Box::new(
+                                CommitStateUnknownError::with_source(
+                                    format!(
+                                        "could not confirm metadata publication at {}",
+                                        self.path
+                                    ),
+                                    error,
+                                ),
+                            )),
+                            MetadataFileStyle::Unique => DataFusionError::External(Box::new(error)),
+                        });
                     }
                 }
-                return Ok(MetadataWriteOutcome::Conflict);
+            }
+        }
+        if matches!(self.style, MetadataFileStyle::Versioned(_)) {
+            let version_files = metadata_files_for_version(store, self.version)
+                .await
+                .map_err(|error| {
+                    DataFusionError::External(Box::new(CommitStateUnknownError::with_source(
+                        format!(
+                            "created {} but could not check concurrent metadata publication",
+                            self.path
+                        ),
+                        error,
+                    )))
+                })?;
+            if version_files.iter().any(|file| file != self.path.as_ref()) {
+                // Successful versioned Create is already discoverable by readers. Neither
+                // this metadata nor its referenced files can safely be removed or retried.
+                return Err(DataFusionError::External(Box::new(
+                    CommitStateUnknownError::from(format!(
+                        "created {} but found concurrent metadata for version {}",
+                        self.path, self.version
+                    )),
+                )));
             }
         }
         Ok(MetadataWriteOutcome::Written)
+    }
+
+    /// A pointer error cannot make an already discoverable versioned Create retryable.
+    pub(crate) fn catalog_publication_error(&self, error: DataFusionError) -> DataFusionError {
+        self.style
+            .catalog_publication_error(self.path.as_ref(), error)
     }
 
     pub(crate) async fn write_hint(&self, store: &StoreContext) {
@@ -169,16 +218,52 @@ impl MetadataFileCommit {
     }
 }
 
+pub(crate) enum PreviousMetadataFile<'a> {
+    /// An authoritative catalog pointer, which may be a URI or an absolute filesystem path.
+    CatalogLocation(&'a str),
+    /// An internal object-store key that must be resolved against the table location.
+    ObjectPath(&'a str),
+}
+
+/// Record a file location, not the object-store key used to load the metadata.
+pub(crate) fn previous_metadata_log_entry(
+    table_url: &Url,
+    previous_metadata_file: PreviousMetadataFile<'_>,
+    previous_timestamp_ms: i64,
+) -> Result<MetadataLog> {
+    Ok(MetadataLog {
+        timestamp_ms: previous_timestamp_ms,
+        metadata_file: match previous_metadata_file {
+            PreviousMetadataFile::CatalogLocation(location) => location.to_string(),
+            PreviousMetadataFile::ObjectPath(path) => table_metadata_location(table_url, path)?,
+        },
+    })
+}
+
 /// Apply snapshot actions and record the previous metadata version exactly once.
 pub(crate) fn apply_snapshot_updates(
+    table_url: &Url,
     metadata: &mut TableMetadata,
     updates: &[TableUpdate],
-    previous_metadata_file: &str,
+    previous_metadata_file: PreviousMetadataFile<'_>,
 ) -> Result<()> {
-    let previous_timestamp = metadata.last_updated_ms;
+    let previous_entry =
+        previous_metadata_log_entry(table_url, previous_metadata_file, metadata.last_updated_ms)?;
+    apply_snapshot_actions(metadata, updates)?;
+    metadata.metadata_log.push(previous_entry);
+    Ok(())
+}
+
+pub(crate) fn apply_snapshot_actions(
+    metadata: &mut TableMetadata,
+    updates: &[TableUpdate],
+) -> Result<()> {
     let timestamp_ms = crate::utils::timestamp::monotonic_timestamp_ms();
     for update in updates {
         match update {
+            TableUpdate::SetProperties { updates } => {
+                metadata.properties.extend(updates.clone());
+            }
             TableUpdate::AddSnapshot { snapshot } => {
                 metadata.last_sequence_number = metadata
                     .last_sequence_number
@@ -204,13 +289,414 @@ pub(crate) fn apply_snapshot_updates(
             TableUpdate::RemoveSnapshotRef { ref_name } => {
                 metadata.refs.remove(ref_name);
             }
+            TableUpdate::RemoveSnapshots { snapshot_ids } => {
+                let ids: std::collections::HashSet<_> = snapshot_ids.iter().copied().collect();
+                if metadata
+                    .current_snapshot_id
+                    .is_some_and(|id| ids.contains(&id))
+                    || metadata
+                        .refs
+                        .values()
+                        .any(|reference| ids.contains(&reference.snapshot_id))
+                {
+                    return internal_err!("Cannot remove a referenced Iceberg snapshot");
+                }
+                metadata
+                    .snapshots
+                    .retain(|snapshot| !ids.contains(&snapshot.snapshot_id));
+                metadata
+                    .statistics
+                    .retain(|file| !ids.contains(&file.snapshot_id));
+                metadata
+                    .partition_statistics
+                    .retain(|file| !ids.contains(&file.snapshot_id));
+                if let Some(last) = metadata
+                    .snapshot_log
+                    .iter()
+                    .rposition(|entry| ids.contains(&entry.snapshot_id))
+                {
+                    metadata.snapshot_log.drain(..=last);
+                }
+            }
+            TableUpdate::RemoveSchemas { schema_ids } => {
+                if schema_ids.contains(&metadata.current_schema_id) {
+                    return internal_err!("Cannot remove the current Iceberg schema");
+                }
+                metadata
+                    .schemas
+                    .retain(|schema| !schema_ids.contains(&schema.schema_id()));
+            }
+            TableUpdate::RemovePartitionSpecs { spec_ids } => {
+                if spec_ids.contains(&metadata.default_spec_id) {
+                    return internal_err!("Cannot remove the default Iceberg partition spec");
+                }
+                metadata
+                    .partition_specs
+                    .retain(|spec| !spec_ids.contains(&spec.spec_id()));
+            }
+            TableUpdate::SetStatistics { statistics } => {
+                metadata
+                    .statistics
+                    .retain(|file| file.snapshot_id != statistics.snapshot_id);
+                metadata.statistics.push(statistics.clone());
+            }
+            TableUpdate::SetPartitionStatistics {
+                partition_statistics,
+            } => {
+                metadata
+                    .partition_statistics
+                    .retain(|file| file.snapshot_id != partition_statistics.snapshot_id);
+                metadata
+                    .partition_statistics
+                    .push(partition_statistics.clone());
+            }
+            TableUpdate::RemoveStatistics { snapshot_id } => metadata
+                .statistics
+                .retain(|file| file.snapshot_id != *snapshot_id),
+            TableUpdate::RemovePartitionStatistics { snapshot_id } => metadata
+                .partition_statistics
+                .retain(|file| file.snapshot_id != *snapshot_id),
             _ => return internal_err!("Unsupported Iceberg snapshot metadata update"),
         }
     }
     metadata.last_updated_ms = timestamp_ms;
-    metadata.metadata_log.push(MetadataLog {
-        timestamp_ms: previous_timestamp,
-        metadata_file: previous_metadata_file.to_string(),
-    });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::operations::replacement_test_support::{ReplacementFault, ReplacementStore};
+
+    #[tokio::test]
+    #[expect(clippy::expect_used)]
+    async fn replacement_storage_requires_exact_readback_and_never_deletes_unknown()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for fault in [
+            ReplacementFault::LostAck,
+            ReplacementFault::PutThenAlreadyExists,
+            ReplacementFault::DifferentBytes,
+            ReplacementFault::Missing,
+            ReplacementFault::ConditionalConflict,
+            ReplacementFault::CompetingVersion,
+            ReplacementFault::ReadbackFailure,
+            ReplacementFault::PostflightList,
+        ] {
+            let store = Arc::new(ReplacementStore::new(fault));
+            let context = StoreContext::new(store.clone(), &Url::parse("memory:///table")?)?;
+            let publication = MetadataFileCommit {
+                path: Path::from("metadata/v2.metadata.json"),
+                location: "memory:///table/metadata/v2.metadata.json".into(),
+                bytes: Bytes::from_static(b"exact prepared metadata"),
+                version: 2,
+                style: MetadataFileStyle::Versioned(BaseMetadataCodec::capture(None)?),
+                version_hint: "2".into(),
+            };
+            assert!(!publication.replacement_version_exists(&context).await?);
+            let result = publication.write_replacement(&context).await;
+            match fault {
+                ReplacementFault::LostAck | ReplacementFault::PutThenAlreadyExists => {
+                    assert_eq!(result?, MetadataWriteOutcome::Written)
+                }
+                ReplacementFault::ConditionalConflict => {
+                    assert_eq!(result?, MetadataWriteOutcome::Conflict)
+                }
+                _ => {
+                    let error = result.expect_err("unresolved publication");
+                    crate::io::test_store::assert_commit_retryability(&error, true);
+                }
+            }
+            let stored = store
+                .inner
+                .get(&Path::from("table/metadata/v2.metadata.json"))
+                .await;
+            match fault {
+                ReplacementFault::Missing => assert!(stored.is_err()),
+                ReplacementFault::LostAck
+                | ReplacementFault::PutThenAlreadyExists
+                | ReplacementFault::CompetingVersion
+                | ReplacementFault::ReadbackFailure
+                | ReplacementFault::PostflightList => {
+                    assert_eq!(stored?.bytes().await?, publication.bytes)
+                }
+                _ => assert_eq!(
+                    stored?.bytes().await?,
+                    Bytes::from_static(b"different metadata")
+                ),
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn replacement_storage_existing_version_is_a_non_destructive_conflict()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store = StoreContext::new(
+            Arc::new(object_store::memory::InMemory::new()),
+            &Url::parse("memory:///table")?,
+        )?;
+        let publication = MetadataFileCommit {
+            path: Path::from("metadata/v2.metadata.json"),
+            location: "memory:///table/metadata/v2.metadata.json".into(),
+            bytes: Bytes::from_static(b"prepared"),
+            version: 2,
+            style: MetadataFileStyle::Versioned(BaseMetadataCodec::capture(None)?),
+            version_hint: "2".into(),
+        };
+        assert!(!publication.replacement_version_exists(&store).await?);
+        assert_eq!(
+            publication.write_replacement(&store).await?,
+            MetadataWriteOutcome::Written
+        );
+        assert!(publication.replacement_version_exists(&store).await?);
+        assert_eq!(
+            store.prefixed.get(&publication.path).await?.bytes().await?,
+            publication.bytes
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[expect(clippy::expect_used)]
+    async fn create_errors_preserve_style_publication_and_retry_semantics() {
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+
+        use object_store::ObjectStoreExt;
+
+        use crate::io::test_store::{PutFault, TestStore, assert_commit_retryability};
+        use crate::spec::{FormatVersion, PartitionSpec, Schema};
+
+        for style in [
+            MetadataFileStyle::Versioned(BaseMetadataCodec::capture(None).expect("base codec")),
+            MetadataFileStyle::Unique,
+        ] {
+            for fault in [
+                PutFault::Reject,
+                PutFault::LostAckUnreadable,
+                PutFault::Collision,
+            ] {
+                let url = Url::parse("memory://bucket/table/").expect("URL");
+                let store =
+                    StoreContext::new(Arc::new(object_store::memory::InMemory::new()), &url)
+                        .expect("store");
+                let metadata: TableMetadata = serde_json::from_value(serde_json::json!({
+                    "format-version": FormatVersion::V2,
+                    "location": url.as_str(),
+                    "last-updated-ms": 0, "last-column-id": 0,
+                    "schemas": [Schema::builder().build().expect("schema")],
+                    "current-schema-id": 0,
+                    "partition-specs": [PartitionSpec::unpartitioned_spec()]
+                }))
+                .expect("metadata");
+                let prepared =
+                    MetadataFileCommit::prepare(&url, &metadata, 2, style).expect("prepare");
+                let mut injected = TestStore::new(store.base);
+                injected.fault = Some((".metadata.json".into(), fault));
+                let injected = Arc::new(injected);
+                let store = StoreContext::new(injected.clone(), &url).expect("store");
+                let result = prepared.write(&store).await;
+                {
+                    let error = result.expect_err("unresolved Create error");
+                    let versioned = matches!(style, MetadataFileStyle::Versioned(_));
+                    assert_commit_retryability(&error, versioned);
+                    let source = match &error {
+                        DataFusionError::External(source) => Some(source),
+                        _ => None,
+                    }
+                    .expect("external error");
+                    let original = if versioned {
+                        std::error::Error::source(
+                            source
+                                .downcast_ref::<CommitStateUnknownError>()
+                                .expect("typed unknown"),
+                        )
+                        .expect("source")
+                    } else {
+                        source.as_ref()
+                    };
+                    assert!(original.is::<object_store::Error>());
+                    assert!(
+                        original
+                            .source()
+                            .expect("I/O source")
+                            .is::<std::io::Error>()
+                    );
+                }
+                assert_eq!(injected.puts.load(Ordering::SeqCst), 1);
+                assert!(injected.deletes.lock().expect("deletes").is_empty());
+                let reader = StoreContext::new(injected.inner.clone(), &url).expect("reader");
+                assert_eq!(
+                    reader.prefixed.head(prepared.path()).await.is_ok(),
+                    matches!(fault, PutFault::LostAckUnreadable)
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn normal_publication_reconciles_exact_bytes_and_rejects_other_bytes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::io::test_store::{PutFault, TestStore};
+        for style in [
+            MetadataFileStyle::Versioned(BaseMetadataCodec::capture(None)?),
+            MetadataFileStyle::Unique,
+        ] {
+            let url = Url::parse("memory:///table")?;
+            let mut injected = TestStore::new(Arc::new(object_store::memory::InMemory::new()));
+            injected.fault = Some((".metadata.json".into(), PutFault::LostAck));
+            let injected = Arc::new(injected);
+            let store = StoreContext::new(injected.clone(), &url)?;
+            let mut publication = MetadataFileCommit {
+                path: Path::from("metadata/v2.metadata.json"),
+                location: "memory:///table/metadata/v2.metadata.json".into(),
+                bytes: Bytes::from_static(b"prepared"),
+                version: 2,
+                style,
+                version_hint: "2".into(),
+            };
+            assert_eq!(
+                publication.write(&store).await?,
+                MetadataWriteOutcome::Written
+            );
+            // An internal retry's AlreadyExists is also resolved by exact readback.
+            assert_eq!(
+                publication.write(&store).await?,
+                MetadataWriteOutcome::Written
+            );
+            publication.bytes = Bytes::from_static(b"different candidate");
+            assert_eq!(
+                publication.write(&store).await?,
+                MetadataWriteOutcome::Conflict
+            );
+            assert_eq!(
+                store
+                    .prefixed
+                    .get(publication.path())
+                    .await?
+                    .bytes()
+                    .await?,
+                Bytes::from_static(b"prepared")
+            );
+            assert!(
+                injected
+                    .deletes
+                    .lock()
+                    .map_err(|e| e.to_string())?
+                    .is_empty()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn previous_metadata_log_resolves_object_keys() -> Result<(), Box<dyn std::error::Error>> {
+        for (table, key, expected) in [
+            (
+                "file:///tmp/table/",
+                "tmp/table/metadata/v1.metadata.json",
+                "file:///tmp/table/metadata/v1.metadata.json",
+            ),
+            (
+                "file:///tmp/table/",
+                "/tmp/table/metadata/v1.metadata.json",
+                "file:///tmp/table/metadata/v1.metadata.json",
+            ),
+            (
+                "s3://bucket/warehouse/table/",
+                "warehouse/table/metadata/v1.metadata.json",
+                "s3://bucket/warehouse/table/metadata/v1.metadata.json",
+            ),
+            (
+                "s3://bucket/warehouse/table/",
+                "metadata/v1.metadata.json",
+                "s3://bucket/warehouse/table/metadata/v1.metadata.json",
+            ),
+            (
+                "file:///C:/warehouse/table/",
+                "C:/warehouse/table/metadata/v1.metadata.json",
+                "file:///C:/warehouse/table/metadata/v1.metadata.json",
+            ),
+            (
+                "file:///C:/warehouse/table/",
+                "warehouse/table/metadata/v1.metadata.json",
+                "file:///C:/warehouse/table/metadata/v1.metadata.json",
+            ),
+        ] {
+            let entry = previous_metadata_log_entry(
+                &Url::parse(table)?,
+                PreviousMetadataFile::ObjectPath(key),
+                123,
+            )?;
+            assert_eq!(entry.metadata_file, expected);
+            assert_eq!(entry.timestamp_ms, 123);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn previous_metadata_log_preserves_catalog_filesystem_locations()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let table = Url::parse("file:///tmp/table/")?;
+        for location in [
+            "/tmp/external/old.metadata.json",
+            "C:/external/old.metadata.json",
+        ] {
+            let entry = previous_metadata_log_entry(
+                &table,
+                PreviousMetadataFile::CatalogLocation(location),
+                456,
+            )?;
+            assert_eq!(entry.metadata_file, location);
+            assert_eq!(entry.timestamp_ms, 456);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn previous_metadata_log_preserves_absolute_locations() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let table = Url::parse("s3://bucket/warehouse/table/")?;
+        for location in [
+            "s3://bucket/warehouse/table/metadata/v1.metadata.json",
+            "s3://bucket/external-root/metadata/v1.metadata.json",
+            "s3://OTHER-BUCKET/external%25/%2f/space%20/hash%23/v1.metadata.json",
+            "file:///outside/space name/percent%/v1.metadata.json",
+            "file:///C:/outside/metadata/v1.metadata.json",
+        ] {
+            let entry = previous_metadata_log_entry(
+                &table,
+                PreviousMetadataFile::CatalogLocation(location),
+                456,
+            )?;
+            assert_eq!(entry.metadata_file, location);
+            assert_eq!(entry.timestamp_ms, 456);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn previous_metadata_log_preserves_escaped_key_identity()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for root in ["file:///", "s3://bucket/"] {
+            // Object keys preserve URL escapes; decoding them would change the object identity.
+            for directory in ["percent%", "percent%25", "slash%2F", "space%20", "hash%23"] {
+                let table = Url::parse(&format!("{root}warehouse/{directory}/"))?;
+                let key = format!("warehouse/{directory}/metadata/v1.metadata.json");
+                let entry = previous_metadata_log_entry(
+                    &table,
+                    PreviousMetadataFile::ObjectPath(&key),
+                    789,
+                )?;
+                assert_eq!(entry.metadata_file, format!("{root}{key}"));
+                assert_eq!(
+                    crate::utils::url_to_object_path(&Url::parse(&entry.metadata_file)?)?.as_ref(),
+                    key
+                );
+            }
+        }
+        Ok(())
+    }
 }

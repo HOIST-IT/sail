@@ -1,9 +1,12 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use std::time::Duration;
 
 use datafusion::prelude::SessionContext;
 use sail_common::config::AppConfig;
 use sail_common::runtime::RuntimeHandle;
 use sail_common::utils::retry::RetryStrategy;
+use tokio_util::sync::CancellationToken;
 
 use crate::id::{DriverId, WorkerId};
 use crate::shuffle::ShuffleBackendKind;
@@ -22,12 +25,15 @@ pub struct WorkerOptions {
     pub worker_external_host: String,
     pub worker_external_port: u16,
     pub worker_heartbeat_interval: Duration,
-    pub task_stream_buffer: usize,
+    pub shuffle_write_buffer_size: usize,
+    pub task_stream_stall_timeout: Duration,
+    pub task_stream_memory_limit: usize,
     pub task_stream_creation_timeout: Duration,
     pub rpc_retry_strategy: RetryStrategy,
     pub shuffle_backend: ShuffleBackendKind,
     pub runtime: RuntimeHandle,
     pub session: SessionContext,
+    pub manager_shutdown: Option<CancellationToken>,
 }
 
 impl WorkerOptions {
@@ -50,7 +56,11 @@ impl WorkerOptions {
             worker_heartbeat_interval: Duration::from_secs(
                 config.cluster.worker_heartbeat_interval_secs,
             ),
-            task_stream_buffer: config.cluster.task_stream_buffer,
+            shuffle_write_buffer_size: config.cluster.shuffle_write_buffer_size,
+            task_stream_stall_timeout: Duration::from_secs(
+                config.cluster.task_stream_stall_timeout_secs,
+            ),
+            task_stream_memory_limit: config.cluster.task_stream_memory_limit,
             task_stream_creation_timeout: Duration::from_secs(
                 config.cluster.task_stream_creation_timeout_secs,
             ),
@@ -58,6 +68,7 @@ impl WorkerOptions {
             shuffle_backend: (&config.cluster.shuffle_backend).into(),
             runtime,
             session,
+            manager_shutdown: None,
         }
     }
 
@@ -79,12 +90,20 @@ impl WorkerOptions {
             worker_external_host: "127.0.0.1".to_string(),
             worker_external_port: 0,
             worker_heartbeat_interval: options.worker_heartbeat_interval,
-            task_stream_buffer: options.task_stream_buffer,
+            shuffle_write_buffer_size: options.shuffle_write_buffer_size,
+            task_stream_stall_timeout: options.task_stream_stall_timeout,
+            task_stream_memory_limit: options.task_stream_memory_limit,
             task_stream_creation_timeout: options.task_stream_creation_timeout,
             rpc_retry_strategy: options.rpc_retry_strategy,
             shuffle_backend: options.shuffle_backend,
             runtime: runtime.clone(),
             session,
+            manager_shutdown: None,
         }
+    }
+
+    pub fn with_manager_shutdown(mut self, token: CancellationToken) -> Self {
+        self.manager_shutdown = Some(token);
+        self
     }
 }

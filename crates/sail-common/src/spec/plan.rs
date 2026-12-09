@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
@@ -284,6 +286,13 @@ pub enum QueryNode {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LakehouseCommandTarget {
+    Table(ObjectName),
+    Path(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum CommandNode {
     ShowString(ShowString),
@@ -302,10 +311,21 @@ pub enum CommandNode {
         arguments: Vec<Expr>,
         named_arguments: Vec<(Identifier, Expr)>,
     },
+    /// A native SQL statement lowered to a format-owned procedure with a table target.
+    CallTableProcedure {
+        format: String,
+        procedure: String,
+        target: LakehouseCommandTarget,
+        arguments: Vec<(Identifier, Expr)>,
+    },
     // catalog operations
     CurrentDatabase,
     SetCurrentDatabase {
         database: ObjectName,
+    },
+    /// Sets the current catalog and database for a name whose first part may be a catalog.
+    SetCurrentNamespace {
+        name: ObjectName,
     },
     ListDatabases {
         qualifier: Option<ObjectName>,
@@ -367,6 +387,12 @@ pub enum CommandNode {
     },
     CreateTable {
         table: ObjectName,
+        #[serde(flatten)]
+        definition: TableDefinition,
+    },
+    CloneTable {
+        table: ObjectName,
+        source: ObjectName,
         #[serde(flatten)]
         definition: TableDefinition,
     },
@@ -434,6 +460,9 @@ pub enum CommandNode {
         table: ObjectName,
         if_exists: bool,
         purge: bool,
+    },
+    TruncateTable {
+        table: ObjectName,
     },
     CreateView {
         view: ObjectName,
@@ -1462,4 +1491,34 @@ pub struct ExprWithSource {
     /// may not be an exact representation of the expression
     /// if the expression is not created from SQL.
     pub source: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lakehouse_target_serialization_preserves_path_intent() -> serde_json::Result<()> {
+        for (target, expected) in [
+            (
+                LakehouseCommandTarget::Path("relative-table".to_string()),
+                serde_json::json!({"path": "relative-table"}),
+            ),
+            (
+                LakehouseCommandTarget::Table(ObjectName::from(["delta", "relative-table"])),
+                serde_json::json!({"table": ["delta", "relative-table"]}),
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(&target)?, expected);
+            let plan = Plan::Command(CommandPlan::new(CommandNode::CallTableProcedure {
+                format: "delta".to_string(),
+                procedure: "describe_detail".to_string(),
+                target,
+                arguments: vec![],
+            }));
+            let encoded = serde_json::to_string(&plan)?;
+            assert_eq!(serde_json::from_str::<Plan>(&encoded)?, plan);
+        }
+        Ok(())
+    }
 }

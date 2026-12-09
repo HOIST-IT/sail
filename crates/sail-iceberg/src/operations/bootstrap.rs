@@ -1,14 +1,4 @@
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// SPDX-License-Identifier: Apache-2.0
 
 /// Bootstrap helper for creating the first snapshot in a new or empty Iceberg table
 ///
@@ -18,28 +8,23 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use bytes::Bytes;
 use datafusion_common::{DataFusionError, Result};
-use object_store::ObjectStoreExt;
 use url::Url;
 
 use crate::io::StoreContext;
 use crate::operations::helpers::format_version_for_schema;
+use crate::operations::metadata_commit::{
+    BaseMetadataCodec, MetadataFileCommit, MetadataFileStyle, MetadataWriteOutcome,
+    PreviousMetadataFile, previous_metadata_log_entry,
+};
 use crate::operations::{PreparedSnapshotCommit, SnapshotProducer, Transaction};
 use crate::physical_plan::commit::IcebergCommitInfo;
-use crate::spec::metadata::table_metadata::SnapshotLog;
 use crate::spec::partition::PartitionSpec;
 use crate::spec::schema::Schema as IcebergSchema;
-use crate::spec::snapshots::{MAIN_BRANCH, SnapshotBuilder, SnapshotReference, SnapshotRetention};
+use crate::spec::snapshots::{MAIN_BRANCH, SnapshotBuilder};
 use crate::spec::{FormatVersion, SortOrder, TableMetadata};
-use crate::table::metadata_loader::{
-    encode_metadata_file, metadata_file_extension_from_properties, metadata_file_version_from_path,
-    write_version_hint,
-};
+use crate::table::metadata_loader::metadata_file_version_from_path;
 use crate::utils::WritePathMode;
-use crate::utils::metadata::{
-    ExistingMetadataFile, failed_metadata_write, reconcile_existing_metadata_file,
-};
 
 /// Strategy for persisting metadata during bootstrap
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,65 +48,11 @@ pub enum NewTableMetadataStyle {
 pub struct BootstrapResult {
     pub table_metadata: TableMetadata,
     pub metadata_file: String,
-    created_paths: Vec<object_store::path::Path>,
-}
-
-impl BootstrapResult {
-    /// Remove the bootstrap metadata file and every snapshot artifact created for it.
-    ///
-    /// Only a bootstrap whose catalog pointer update was never sent may be removed. Once the
-    /// update is sent, the catalog may reference the bootstrap even when the update reports an
-    /// error, so its artifacts are kept.
-    ///
-    /// The metadata file is removed first. When that fails, the artifacts it references are
-    /// retained so that it never names missing files.
-    pub(crate) async fn cleanup(self, store_ctx: &StoreContext) -> Result<()> {
-        let metadata_path = object_store::path::Path::from(self.metadata_file);
-        match store_ctx.prefixed.delete(&metadata_path).await {
-            Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
-            Err(error) => {
-                return Err(DataFusionError::Execution(format!(
-                    "failed to remove unpublished Iceberg bootstrap metadata {metadata_path}; dependent artifacts were retained: {error}"
-                )));
-            }
-        }
-
-        let mut failures = Vec::new();
-        for path in self.created_paths.into_iter().rev() {
-            match store_ctx.prefixed.delete(&path).await {
-                Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
-                Err(error) => failures.push(format!("{path}: {error}")),
-            }
-        }
-        if failures.is_empty() {
-            Ok(())
-        } else {
-            Err(DataFusionError::Execution(format!(
-                "failed to clean uncommitted Iceberg bootstrap artifacts after metadata removal: {}",
-                failures.join("; ")
-            )))
-        }
-    }
-}
-
-/// Whether a bootstrap metadata write lost a race with a concurrent writer.
-pub(crate) fn is_bootstrap_metadata_conflict(error: &DataFusionError) -> bool {
-    matches!(
-        error,
-        DataFusionError::External(source)
-            if source
-                .downcast_ref::<object_store::Error>()
-                .is_some_and(|error| matches!(error, object_store::Error::AlreadyExists { .. }))
-    )
 }
 
 struct PreparedMetadataVersion {
     table_metadata: TableMetadata,
-    metadata_file: String,
-    version_hint: String,
-    metadata_path: object_store::path::Path,
-    metadata_bytes: Vec<u8>,
-    metadata_style: NewTableMetadataStyle,
+    publication: MetadataFileCommit,
 }
 
 fn initial_metadata_version(metadata_style: NewTableMetadataStyle) -> i32 {
@@ -132,142 +63,107 @@ fn initial_metadata_version(metadata_style: NewTableMetadataStyle) -> i32 {
 }
 
 fn prepare_metadata_version(
+    table_url: &Url,
     table_metadata: TableMetadata,
     version: i32,
     metadata_style: NewTableMetadataStyle,
+    base_codec: BaseMetadataCodec,
 ) -> Result<PreparedMetadataVersion> {
-    let metadata_json = table_metadata
-        .to_json()
-        .map_err(|error| DataFusionError::External(Box::new(error)))?;
-    let file_extension = metadata_file_extension_from_properties(&table_metadata.properties)?;
-    let (metadata_file, version_hint) = match metadata_style {
-        NewTableMetadataStyle::Hadoop => (
-            format!("metadata/v{version}{file_extension}"),
-            version.to_string(),
-        ),
-        NewTableMetadataStyle::Uuid => {
-            let file_name = format!("{version:05}-{}{}", uuid::Uuid::new_v4(), file_extension);
-            (format!("metadata/{file_name}"), file_name)
-        }
+    let style = match metadata_style {
+        NewTableMetadataStyle::Hadoop => MetadataFileStyle::Versioned(base_codec),
+        NewTableMetadataStyle::Uuid => MetadataFileStyle::Unique,
     };
-    let metadata_bytes = encode_metadata_file(&metadata_file, &metadata_json)
-        .map_err(|error| DataFusionError::External(Box::new(error)))?;
-    let metadata_path = object_store::path::Path::from(metadata_file.as_str());
-
+    let publication = MetadataFileCommit::prepare(table_url, &table_metadata, version, style)?;
     Ok(PreparedMetadataVersion {
         table_metadata,
-        metadata_file,
-        version_hint,
-        metadata_path,
-        metadata_bytes,
-        metadata_style,
+        publication,
     })
 }
 
 async fn publish_metadata_version(
     store_ctx: &StoreContext,
     prepared: PreparedMetadataVersion,
+    mut snapshot: Option<PreparedSnapshotCommit>,
 ) -> Result<BootstrapResult> {
     let PreparedMetadataVersion {
         table_metadata,
-        metadata_file,
-        version_hint,
-        metadata_path,
-        metadata_bytes,
-        metadata_style,
+        publication,
     } = prepared;
-    // A create-only put keeps a concurrent writer's metadata version from being replaced.
-    let metadata_bytes = Bytes::from(metadata_bytes);
-    match store_ctx
-        .prefixed
-        .put_opts(
-            &metadata_path,
-            object_store::PutPayload::from(metadata_bytes.clone()),
-            object_store::PutOptions {
-                mode: object_store::PutMode::Create,
-                ..Default::default()
-            },
+    let conflict = || {
+        DataFusionError::Plan(
+            "Iceberg bootstrap conflict: metadata version already exists; replan the operation"
+                .into(),
         )
-        .await
-    {
-        Ok(_) => {}
-        // A retried put whose first attempt landed reports its own file as existing, so the
-        // file is read back before the write is treated as a lost race.
-        Err(error @ object_store::Error::AlreadyExists { .. }) => {
-            match reconcile_existing_metadata_file(store_ctx, &metadata_path, &metadata_bytes)
-                .await?
-            {
-                ExistingMetadataFile::Written => {
-                    log::warn!(
-                        "Iceberg metadata file {metadata_file} was reported as existing but holds \
-                         the bytes this write sent, so the write landed: {error}"
-                    );
-                }
-                ExistingMetadataFile::Concurrent => {
-                    return Err(DataFusionError::External(Box::new(error)));
-                }
+    };
+    let preflight = match publication.replacement_version_exists(store_ctx).await {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(conflict()),
+        Err(error) => Err(error),
+    };
+    if let Err(error) = preflight {
+        if let Some(snapshot) = snapshot {
+            snapshot.cleanup().await;
+        }
+        return Err(error);
+    }
+    if let Some(snapshot) = snapshot.as_mut() {
+        snapshot.publication_started();
+    }
+    // Do not retry with writer outputs prepared against a potentially replaced schema/spec.
+    match publication.write_replacement(store_ctx).await? {
+        MetadataWriteOutcome::Written => {
+            if let Some(snapshot) = snapshot {
+                snapshot.commit_succeeded();
             }
         }
-        // A Hadoop-style file publishes the table version as soon as it exists, while a
-        // catalog-style file is published only by a catalog update that is never sent after
-        // this error.
-        Err(error) => {
-            return Err(match metadata_style {
-                NewTableMetadataStyle::Hadoop => {
-                    failed_metadata_write(store_ctx, &metadata_path, error)
-                }
-                NewTableMetadataStyle::Uuid => DataFusionError::External(Box::new(error)),
-            });
+        MetadataWriteOutcome::Conflict => {
+            if let Some(mut snapshot) = snapshot {
+                snapshot.publication_did_not_happen();
+                snapshot.cleanup().await;
+            }
+            return Err(conflict());
         }
     }
-    write_version_hint(&store_ctx.prefixed, &version_hint).await;
+    publication.write_hint(store_ctx).await;
 
     Ok(BootstrapResult {
         table_metadata,
-        metadata_file,
-        created_paths: Vec::new(),
+        metadata_file: publication.path().to_string(),
     })
 }
 
-/// Publish bootstrap metadata and hand the snapshot artifacts to the result, so that the
-/// caller can still remove the uncommitted snapshot when it never sends the catalog pointer
-/// update.
-async fn publish_bootstrap_snapshot(
-    store_ctx: &StoreContext,
-    mut prepared_snapshot: PreparedSnapshotCommit,
-    prepared_metadata: PreparedMetadataVersion,
-) -> Result<BootstrapResult> {
-    prepared_snapshot.publication_started();
-    match publish_metadata_version(store_ctx, prepared_metadata).await {
-        Ok(mut result) => {
-            result.created_paths = prepared_snapshot.into_created_paths();
-            Ok(result)
-        }
-        // Another writer's file holds this version, so nothing references these artifacts.
-        Err(error) if is_bootstrap_metadata_conflict(&error) => {
-            prepared_snapshot.publication_did_not_happen();
-            prepared_snapshot.cleanup().await;
-            Err(error)
-        }
-        // The metadata file may have landed, so its artifacts are kept.
-        Err(error) => Err(error),
-    }
-}
-
 async fn write_metadata_version(
+    table_url: &Url,
     store_ctx: &StoreContext,
     table_metadata: TableMetadata,
     version: i32,
     metadata_style: NewTableMetadataStyle,
+    base_codec: BaseMetadataCodec,
 ) -> Result<BootstrapResult> {
-    let prepared = prepare_metadata_version(table_metadata, version, metadata_style)?;
-    publish_metadata_version(store_ctx, prepared).await
+    let prepared = prepare_metadata_version(
+        table_url,
+        table_metadata,
+        version,
+        metadata_style,
+        base_codec,
+    )?;
+    publish_metadata_version(store_ctx, prepared, None).await
 }
 
 pub(crate) async fn prepare_bootstrap_snapshot(
     table_url: &Url,
     store_ctx: &StoreContext,
     commit_info: &IcebergCommitInfo,
+    table_metadata: &TableMetadata,
+) -> Result<PreparedSnapshotCommit> {
+    prepare_bootstrap_snapshot_for_commit(table_url, store_ctx, Some(commit_info), table_metadata)
+        .await
+}
+
+pub(crate) async fn prepare_bootstrap_snapshot_for_commit(
+    table_url: &Url,
+    store_ctx: &StoreContext,
+    commit_info: Option<&IcebergCommitInfo>,
     table_metadata: &TableMetadata,
 ) -> Result<PreparedSnapshotCommit> {
     let iceberg_schema = table_metadata
@@ -309,22 +205,44 @@ pub(crate) async fn prepare_bootstrap_snapshot(
         crate::spec::ManifestContentType::Data,
     );
 
-    let snapshot_producer = SnapshotProducer::new(
+    let mut snapshot_producer = SnapshotProducer::new(
         &transaction,
-        commit_info.data_files.clone(),
+        commit_info
+            .map(|info| info.data_files.clone())
+            .unwrap_or_default(),
         Some(store_ctx.clone()),
         Some(manifest_metadata),
     )
     .with_bootstrap(true)
-    .with_snapshot_properties(commit_info.snapshot_properties.clone())
-    .with_commit_id(commit_info.commit_id.clone())
-    .with_added_delete_files(commit_info.delete_files.clone())
     .with_partition_specs(table_metadata.partition_specs.clone())
     .with_row_lineage_start_row_id(row_lineage_start_row_id)
-    .with_write_path_mode(WritePathMode::Absolute);
+    .with_write_path_mode(WritePathMode::Absolute)
+    .with_commit_target(
+        commit_info
+            .map(|info| info.commit_target.clone())
+            .unwrap_or_default(),
+        Some(table_metadata),
+    );
 
+    let update_kind = if let Some(commit_info) = commit_info {
+        snapshot_producer = snapshot_producer
+            .mark_dynamic_partition_overwrite(commit_info.dynamic_partition_overwrite)
+            .with_snapshot_properties(commit_info.snapshot_properties.clone())
+            .with_commit_id(commit_info.commit_id.clone())
+            .with_action_summary_properties(
+                commit_info
+                    .action_summary
+                    .as_ref()
+                    .map(|summary| summary.properties())
+                    .unwrap_or_default(),
+            )
+            .with_added_delete_files(commit_info.delete_files.clone());
+        commit_info.snapshot_update_kind
+    } else {
+        crate::operations::SnapshotUpdateKind::FullOverwrite
+    };
     snapshot_producer
-        .prepare(commit_info.snapshot_update_kind)
+        .prepare(update_kind)
         .await
         .map_err(DataFusionError::Execution)
 }
@@ -402,42 +320,33 @@ pub async fn bootstrap_new_table_with_style(
         Some(manifest_metadata),
     )
     .with_bootstrap(true)
+    .mark_dynamic_partition_overwrite(commit_info.dynamic_partition_overwrite)
     .with_snapshot_properties(commit_info.snapshot_properties.clone())
     .with_commit_id(commit_info.commit_id.clone())
+    .with_action_summary_properties(
+        commit_info
+            .action_summary
+            .as_ref()
+            .map(|summary| summary.properties())
+            .unwrap_or_default(),
+    )
     .with_added_delete_files(commit_info.delete_files.clone())
     .with_partition_specs(vec![partition_spec.clone()])
     .with_row_lineage_start_row_id(row_lineage_start_row_id)
-    .with_write_path_mode(WritePathMode::Absolute);
+    .with_write_path_mode(WritePathMode::Absolute)
+    .with_commit_target(commit_info.commit_target.clone(), None);
 
     let prepared_snapshot = snapshot_producer
         .prepare(commit_info.snapshot_update_kind)
         .await
         .map_err(DataFusionError::Execution)?;
 
-    let snapshot = match prepared_snapshot
-        .action_commit()
-        .updates()
-        .iter()
-        .find_map(|update| match update {
-            crate::spec::catalog::TableUpdate::AddSnapshot { snapshot } => Some(snapshot.clone()),
-            _ => None,
-        }) {
-        Some(snapshot) => snapshot,
-        None => {
-            prepared_snapshot.cleanup().await;
-            return Err(DataFusionError::Plan(
-                "No snapshot in bootstrap commit".to_string(),
-            ));
-        }
-    };
-
-    let commit_timestamp_ms = crate::utils::timestamp::monotonic_timestamp_ms();
     let mut table_metadata = TableMetadata {
         format_version,
         table_uuid: None,
         location: table_url.to_string(),
-        last_sequence_number: snapshot.sequence_number(),
-        last_updated_ms: commit_timestamp_ms,
+        last_sequence_number: 0,
+        last_updated_ms: 0,
         last_column_id: iceberg_schema.highest_field_id(),
         schemas: vec![iceberg_schema.clone()],
         current_schema_id: iceberg_schema.schema_id(),
@@ -445,40 +354,39 @@ pub async fn bootstrap_new_table_with_style(
         default_spec_id: partition_spec.spec_id(),
         last_partition_id: partition_spec.last_assigned_field_id(),
         properties: table_properties,
-        current_snapshot_id: Some(snapshot.snapshot_id()),
-        next_row_id: snapshot.added_rows.and_then(|added_rows| {
-            row_lineage_start_row_id.map(|start_row_id| start_row_id + added_rows)
-        }),
+        current_snapshot_id: None,
+        next_row_id: row_lineage_start_row_id,
         encryption_keys: vec![],
-        snapshots: vec![snapshot.clone()],
-        snapshot_log: vec![SnapshotLog {
-            timestamp_ms: commit_timestamp_ms,
-            snapshot_id: snapshot.snapshot_id(),
-        }],
+        snapshots: vec![],
+        snapshot_log: vec![],
         metadata_log: vec![],
         sort_orders: vec![],
         default_sort_order_id: None,
-        refs: std::iter::once((
-            crate::spec::snapshots::MAIN_BRANCH.to_string(),
-            SnapshotReference {
-                snapshot_id: snapshot.snapshot_id(),
-                retention: SnapshotRetention::Branch {
-                    min_snapshots_to_keep: None,
-                    max_snapshot_age_ms: None,
-                    max_ref_age_ms: None,
-                },
-            },
-        ))
-        .collect(),
+        refs: std::collections::HashMap::new(),
         statistics: vec![],
         partition_statistics: vec![],
     };
+    if let Err(error) = crate::operations::metadata_commit::apply_snapshot_actions(
+        &mut table_metadata,
+        prepared_snapshot.action_commit().updates(),
+    ) {
+        prepared_snapshot.cleanup().await;
+        return Err(error);
+    }
+    table_metadata.last_updated_ms = table_metadata
+        .snapshot_log
+        .last()
+        .map_or_else(crate::utils::timestamp::monotonic_timestamp_ms, |entry| {
+            entry.timestamp_ms
+        });
     table_metadata.ensure_required_format_fields();
 
     let prepared_metadata = match prepare_metadata_version(
+        table_url,
         table_metadata,
         initial_metadata_version(metadata_style),
         metadata_style,
+        BaseMetadataCodec::capture(None)?,
     ) {
         Ok(prepared) => prepared,
         Err(error) => {
@@ -486,7 +394,7 @@ pub async fn bootstrap_new_table_with_style(
             return Err(error);
         }
     };
-    publish_bootstrap_snapshot(store_ctx, prepared_snapshot, prepared_metadata).await
+    publish_metadata_version(store_ctx, prepared_metadata, Some(prepared_snapshot)).await
 }
 
 pub async fn bootstrap_empty_table_metadata(
@@ -497,6 +405,25 @@ pub async fn bootstrap_empty_table_metadata(
     table_properties: &[(String, String)],
     metadata_style: NewTableMetadataStyle,
 ) -> Result<BootstrapResult> {
+    let table_metadata =
+        empty_table_metadata(table_url, iceberg_schema, partition_spec, table_properties)?;
+    write_metadata_version(
+        table_url,
+        store_ctx,
+        table_metadata,
+        initial_metadata_version(metadata_style),
+        metadata_style,
+        BaseMetadataCodec::capture(None)?,
+    )
+    .await
+}
+
+pub(crate) fn empty_table_metadata(
+    table_url: &Url,
+    iceberg_schema: IcebergSchema,
+    partition_spec: PartitionSpec,
+    table_properties: &[(String, String)],
+) -> Result<TableMetadata> {
     let (format_version, table_properties) =
         crate::properties::metadata_properties_from_table_properties(table_properties)?;
     let format_version = format_version.max(format_version_for_schema(&iceberg_schema));
@@ -529,13 +456,7 @@ pub async fn bootstrap_empty_table_metadata(
     };
     table_metadata.ensure_required_format_fields();
 
-    write_metadata_version(
-        store_ctx,
-        table_metadata,
-        initial_metadata_version(metadata_style),
-        metadata_style,
-    )
-    .await
+    Ok(table_metadata)
 }
 
 pub async fn replace_empty_table_metadata(
@@ -548,6 +469,11 @@ pub async fn replace_empty_table_metadata(
     latest_meta_path: &str,
     metadata_style: NewTableMetadataStyle,
 ) -> Result<BootstrapResult> {
+    let previous_entry = previous_metadata_log_entry(
+        table_url,
+        PreviousMetadataFile::ObjectPath(latest_meta_path),
+        previous_metadata.last_updated_ms,
+    )?;
     let (requested_format_version, table_properties) =
         crate::properties::metadata_properties_from_table_properties(table_properties)?;
     let format_version = previous_metadata
@@ -598,12 +524,7 @@ pub async fn replace_empty_table_metadata(
     replacement_metadata.properties = table_properties;
     replacement_metadata.current_snapshot_id = Some(-1);
     replacement_metadata.next_row_id = next_row_id;
-    replacement_metadata
-        .metadata_log
-        .push(crate::spec::metadata::table_metadata::MetadataLog {
-            timestamp_ms: previous_metadata.last_updated_ms,
-            metadata_file: latest_meta_path.to_string(),
-        });
+    replacement_metadata.metadata_log.push(previous_entry);
     replacement_metadata.refs.remove(MAIN_BRANCH);
     if format_version >= FormatVersion::V2 {
         if !replacement_metadata
@@ -624,7 +545,15 @@ pub async fn replace_empty_table_metadata(
     let version = metadata_file_version_from_path(latest_meta_path)
         .map(|version| version + 1)
         .unwrap_or_else(|| replacement_metadata.metadata_log.len() as i32 + 1);
-    write_metadata_version(store_ctx, replacement_metadata, version, metadata_style).await
+    write_metadata_version(
+        table_url,
+        store_ctx,
+        replacement_metadata,
+        version,
+        metadata_style,
+        BaseMetadataCodec::capture(Some(previous_metadata))?,
+    )
+    .await
 }
 
 /// Bootstrap the first snapshot for an existing table that has no current snapshot
@@ -642,6 +571,15 @@ pub async fn bootstrap_first_snapshot(
     previous_metadata_file: Option<&str>,
     persist_strategy: PersistStrategy,
 ) -> Result<BootstrapResult> {
+    let base_codec = BaseMetadataCodec::capture(Some(&table_metadata))?;
+    let previous_entry = previous_metadata_log_entry(
+        table_url,
+        previous_metadata_file.map_or(
+            PreviousMetadataFile::ObjectPath(latest_meta_path),
+            PreviousMetadataFile::CatalogLocation,
+        ),
+        table_metadata.last_updated_ms,
+    )?;
     let iceberg_schema = table_metadata
         .current_schema()
         .cloned()
@@ -653,55 +591,19 @@ pub async fn bootstrap_first_snapshot(
     let prepared_snapshot =
         prepare_bootstrap_snapshot(table_url, store_ctx, commit_info, &table_metadata).await?;
 
-    let snapshot = match prepared_snapshot
-        .action_commit()
-        .updates()
-        .iter()
-        .find_map(|update| match update {
-            crate::spec::catalog::TableUpdate::AddSnapshot { snapshot } => Some(snapshot.clone()),
-            _ => None,
-        }) {
-        Some(snapshot) => snapshot,
-        None => {
-            prepared_snapshot.cleanup().await;
-            return Err(DataFusionError::Plan(
-                "No snapshot in bootstrap commit".to_string(),
-            ));
-        }
-    };
-
-    let previous_metadata_timestamp_ms = table_metadata.last_updated_ms;
-    let commit_timestamp_ms = crate::utils::timestamp::monotonic_timestamp_ms();
-    table_metadata.current_snapshot_id = Some(snapshot.snapshot_id());
-    table_metadata.snapshots.push(snapshot.clone());
-    table_metadata.snapshot_log.push(SnapshotLog {
-        timestamp_ms: commit_timestamp_ms,
-        snapshot_id: snapshot.snapshot_id(),
-    });
-    table_metadata
-        .metadata_log
-        .push(crate::spec::metadata::table_metadata::MetadataLog {
-            timestamp_ms: previous_metadata_timestamp_ms,
-            metadata_file: previous_metadata_file
-                .unwrap_or(latest_meta_path)
-                .to_string(),
-        });
-    table_metadata.last_sequence_number = snapshot.sequence_number();
-    table_metadata.last_updated_ms = commit_timestamp_ms;
-    if let Some(added_rows) = snapshot.added_rows {
-        table_metadata.advance_next_row_id(added_rows);
+    if let Err(error) = crate::operations::metadata_commit::apply_snapshot_actions(
+        &mut table_metadata,
+        prepared_snapshot.action_commit().updates(),
+    ) {
+        prepared_snapshot.cleanup().await;
+        return Err(error);
     }
-
-    table_metadata
-        .refs
-        .entry(MAIN_BRANCH.to_string())
-        .or_insert_with(|| SnapshotReference {
-            snapshot_id: snapshot.snapshot_id(),
-            retention: SnapshotRetention::Branch {
-                min_snapshots_to_keep: None,
-                max_snapshot_age_ms: None,
-                max_ref_age_ms: None,
-            },
+    table_metadata.metadata_log.push(previous_entry);
+    table_metadata.last_updated_ms = table_metadata
+        .snapshot_log
+        .last()
+        .map_or_else(crate::utils::timestamp::monotonic_timestamp_ms, |entry| {
+            entry.timestamp_ms
         });
 
     let version = metadata_file_version_from_path(latest_meta_path)
@@ -711,15 +613,20 @@ pub async fn bootstrap_first_snapshot(
         PersistStrategy::NewVersion => NewTableMetadataStyle::Hadoop,
         PersistStrategy::NewUuidVersion => NewTableMetadataStyle::Uuid,
     };
-    let prepared_metadata = match prepare_metadata_version(table_metadata, version, metadata_style)
-    {
+    let prepared_metadata = match prepare_metadata_version(
+        table_url,
+        table_metadata,
+        version,
+        metadata_style,
+        base_codec,
+    ) {
         Ok(prepared) => prepared,
         Err(error) => {
             prepared_snapshot.cleanup().await;
             return Err(error);
         }
     };
-    publish_bootstrap_snapshot(store_ctx, prepared_snapshot, prepared_metadata).await
+    publish_metadata_version(store_ctx, prepared_metadata, Some(prepared_snapshot)).await
 }
 
 #[cfg(test)]
@@ -727,15 +634,18 @@ pub async fn bootstrap_first_snapshot(
 mod tests {
     use std::ops::Range;
 
+    use bytes::Bytes;
     use futures::TryStreamExt;
     use futures::stream::BoxStream;
     use object_store::path::Path;
     use object_store::{
         CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-        PutMultipartOptions, PutOptions, PutPayload, PutResult,
+        ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult,
     };
 
     use super::*;
+    use crate::spec::metadata::table_metadata::SnapshotLog;
+    use crate::spec::snapshots::{SnapshotReference, SnapshotRetention};
     use crate::spec::{
         BlobMetadata, NestedField, NullOrder, Operation, PartitionStatisticsFile, PrimitiveType,
         SortDirection, SortField, SortOrder, StatisticsFile, Transform, Type,
@@ -825,6 +735,97 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn bootstrap_publication_errors_preserve_style_source_and_visibility() {
+        use std::sync::atomic::Ordering;
+
+        use sail_common_datafusion::error::CommitStateUnknownError;
+
+        use crate::io::test_store::{PutFault, TestStore, assert_commit_retryability};
+
+        for style in [NewTableMetadataStyle::Hadoop, NewTableMetadataStyle::Uuid] {
+            for fault in [PutFault::Reject, PutFault::LostAckUnreadable] {
+                let url = Url::parse("memory://bucket/bootstrap/").expect("URL");
+                let mut injected = TestStore::new(Arc::new(object_store::memory::InMemory::new()));
+                injected.fault = Some((".metadata.json".into(), fault));
+                let injected = Arc::new(injected);
+                let store = StoreContext::new(injected.clone(), &url).expect("store");
+                let metadata: TableMetadata = serde_json::from_value(serde_json::json!({
+                    "format-version": FormatVersion::V2,
+                    "location": url.as_str(),
+                    "table-uuid": "00000000-0000-0000-0000-000000000001",
+                    "last-updated-ms": 0, "last-column-id": 0,
+                    "schemas": [IcebergSchema::builder().build().expect("schema")],
+                    "current-schema-id": 0,
+                    "partition-specs": [PartitionSpec::unpartitioned_spec()]
+                }))
+                .expect("metadata");
+                let prepared = prepare_metadata_version(
+                    &url,
+                    metadata.clone(),
+                    1,
+                    style,
+                    BaseMetadataCodec::capture(None).expect("base codec"),
+                )
+                .expect("prepare");
+                let path = prepared.publication.path().clone();
+                let bytes = metadata.to_json().expect("metadata bytes");
+                let error = publish_metadata_version(&store, prepared, None)
+                    .await
+                    .expect_err("publication fault");
+                let hadoop = matches!(style, NewTableMetadataStyle::Hadoop);
+                assert_commit_retryability(&error, hadoop);
+                let source = match &error {
+                    DataFusionError::External(source) => Some(source),
+                    _ => None,
+                }
+                .expect("external error");
+                let original = if hadoop {
+                    std::error::Error::source(
+                        source
+                            .downcast_ref::<CommitStateUnknownError>()
+                            .expect("unknown state"),
+                    )
+                    .expect("original source")
+                } else {
+                    source.as_ref()
+                };
+                assert!(original.is::<object_store::Error>());
+                assert!(
+                    original
+                        .source()
+                        .expect("I/O source")
+                        .is::<std::io::Error>()
+                );
+                assert_eq!(injected.puts.load(Ordering::SeqCst), 1);
+                assert!(injected.deletes.lock().expect("deletes").is_empty());
+                let reader = StoreContext::new(injected.inner.clone(), &url).expect("reader");
+                let objects = reader
+                    .prefixed
+                    .list(None)
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .expect("objects");
+                if matches!(fault, PutFault::LostAckUnreadable) {
+                    assert_eq!(objects.len(), 1);
+                    assert_eq!(objects[0].location, path);
+                    let published = reader
+                        .prefixed
+                        .get(&path)
+                        .await
+                        .expect("metadata")
+                        .bytes()
+                        .await
+                        .expect("bytes");
+                    assert_eq!(published.as_ref(), bytes.as_slice());
+                    TableMetadata::from_json(&published).expect("readable metadata");
+                } else {
+                    assert!(objects.is_empty());
+                }
+            }
+        }
+    }
+
     #[test]
     fn bootstrap_metadata_ignores_version_hint_failure() {
         futures::executor::block_on(async {
@@ -893,12 +894,14 @@ mod tests {
                 manifest_list_path: String::new(),
                 updates: vec![],
                 requirements: vec![],
+                dynamic_partition_overwrite: false,
+                action_summary: None,
                 table_properties: vec![("format-version".to_string(), "2".to_string())],
-                snapshot_properties: vec![],
-                caller_expected_snapshot_id: None,
+                snapshot_properties: Default::default(),
                 commit_id: None,
                 lakehouse_table: None,
                 snapshot_update_kind: crate::operations::SnapshotUpdateKind::FastAppend,
+                commit_target: Default::default(),
                 schema: Some(schema),
                 partition_spec: Some(PartitionSpec::builder().with_spec_id(1).build()),
             };
@@ -924,6 +927,163 @@ mod tests {
                 "snapshot artifacts were removed after uncertain publication: {remaining:?}"
             );
         });
+    }
+
+    #[tokio::test]
+    async fn first_snapshot_publication_reconciles_faults_without_deleting_unknown_outputs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::atomic::Ordering;
+
+        use crate::operations::replacement_test_support::{ReplacementFault, ReplacementStore};
+
+        for style in [NewTableMetadataStyle::Hadoop, NewTableMetadataStyle::Uuid] {
+            for fault in [
+                ReplacementFault::LostAck,
+                ReplacementFault::PutThenAlreadyExists,
+                ReplacementFault::DifferentBytes,
+                ReplacementFault::Missing,
+                ReplacementFault::ConditionalConflict,
+                ReplacementFault::CompetingVersion,
+                ReplacementFault::ReadbackFailure,
+                ReplacementFault::PostflightList,
+            ] {
+                let url = Url::parse("memory:///table/")?;
+                let store = Arc::new(ReplacementStore::new(fault));
+                store.disabled.store(true, Ordering::SeqCst);
+                let context = StoreContext::new(store.clone(), &url)?;
+                let schema = IcebergSchema::builder()
+                    .with_fields([Arc::new(NestedField::required(
+                        1,
+                        "id",
+                        Type::Primitive(PrimitiveType::Int),
+                    ))])
+                    .build()?;
+                let base = bootstrap_empty_table_metadata(
+                    &url,
+                    &context,
+                    schema,
+                    PartitionSpec::unpartitioned_spec(),
+                    &[],
+                    style,
+                )
+                .await?;
+                let base_path = Path::from(base.metadata_file.as_str());
+                let base_bytes = context.prefixed.get(&base_path).await?.bytes().await?;
+                let hint_path = Path::from("metadata/version-hint.text");
+                let hint_before = context.prefixed.get(&hint_path).await?.bytes().await?;
+                let task_path = Path::from("data/task.parquet");
+                context
+                    .prefixed
+                    .put(&task_path, Bytes::from_static(b"task data").into())
+                    .await?;
+                let commit = IcebergCommitInfo {
+                    table_uri: url.to_string(),
+                    row_count: 1,
+                    data_files: vec![serde_json::from_value(serde_json::json!({
+                        "content": "DATA", "file_path": "memory:///table/data/task.parquet",
+                        "file_format": "PARQUET", "partition": [], "record_count": 1,
+                        "file_size_in_bytes": 9, "partition_spec_id": 0
+                    }))?],
+                    delete_files: vec![],
+                    manifest_path: String::new(),
+                    manifest_list_path: String::new(),
+                    updates: vec![],
+                    requirements: vec![],
+                    dynamic_partition_overwrite: false,
+                    action_summary: None,
+                    table_properties: vec![],
+                    snapshot_properties: Default::default(),
+                    commit_id: None,
+                    lakehouse_table: None,
+                    snapshot_update_kind: crate::operations::SnapshotUpdateKind::FastAppend,
+                    commit_target: Default::default(),
+                    schema: None,
+                    partition_spec: None,
+                };
+                store.metadata_puts.store(0, Ordering::SeqCst);
+                store.disabled.store(false, Ordering::SeqCst);
+                let result = bootstrap_first_snapshot(
+                    &url,
+                    &context,
+                    &commit,
+                    base.table_metadata,
+                    &base.metadata_file,
+                    None,
+                    match style {
+                        NewTableMetadataStyle::Hadoop => PersistStrategy::NewVersion,
+                        NewTableMetadataStyle::Uuid => PersistStrategy::NewUuidVersion,
+                    },
+                )
+                .await;
+                let written = matches!(
+                    fault,
+                    ReplacementFault::LostAck | ReplacementFault::PutThenAlreadyExists
+                ) || (style == NewTableMetadataStyle::Uuid
+                    && matches!(
+                        fault,
+                        ReplacementFault::CompetingVersion | ReplacementFault::PostflightList
+                    ));
+                if written {
+                    let result = result?;
+                    let bytes = context
+                        .prefixed
+                        .get(&Path::from(result.metadata_file))
+                        .await?
+                        .bytes()
+                        .await?;
+                    let metadata = TableMetadata::from_json(&bytes)?;
+                    assert_eq!(
+                        serde_json::to_value(&metadata)?,
+                        serde_json::to_value(&result.table_metadata)?
+                    );
+                    let snapshot = metadata
+                        .current_snapshot()
+                        .ok_or("missing published snapshot")?;
+                    let manifests =
+                        crate::io::load_manifest_list(&context, snapshot.manifest_list()).await?;
+                    assert_eq!(manifests.entries().len(), 1);
+                    let manifest =
+                        crate::io::load_manifest(&context, &manifests.entries()[0].manifest_path)
+                            .await?;
+                    assert_eq!(
+                        manifest.entries()[0].data_file.file_path,
+                        "memory:///table/data/task.parquet"
+                    );
+                    assert_eq!(manifest.entries()[0].data_file.record_count, 1);
+                } else {
+                    let error = result
+                        .err()
+                        .ok_or("conflict or unknown outcome must not succeed")?;
+                    if matches!(fault, ReplacementFault::ConditionalConflict) {
+                        assert!(error.to_string().contains("replan"));
+                    }
+                    assert_eq!(
+                        context.prefixed.get(&hint_path).await?.bytes().await?,
+                        hint_before
+                    );
+                }
+                assert_eq!(
+                    context.prefixed.get(&base_path).await?.bytes().await?,
+                    base_bytes
+                );
+                context.prefixed.head(&task_path).await?;
+                let files = store.inner.list(None).try_collect::<Vec<_>>().await?;
+                let avro_count = files
+                    .iter()
+                    .filter(|file| file.location.as_ref().ends_with(".avro"))
+                    .count();
+                assert_eq!(
+                    avro_count,
+                    if matches!(fault, ReplacementFault::ConditionalConflict) {
+                        0
+                    } else {
+                        2
+                    },
+                    "only a definite conflict permits manifest cleanup: {style:?}, {fault:?}"
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -952,6 +1112,8 @@ mod tests {
                 manifest_list_path: String::new(),
                 updates: vec![],
                 requirements: vec![],
+                dynamic_partition_overwrite: false,
+                action_summary: None,
                 table_properties: vec![
                     ("format-version".to_string(), "2".to_string()),
                     (
@@ -959,11 +1121,11 @@ mod tests {
                         "zstd".to_string(),
                     ),
                 ],
-                snapshot_properties: vec![],
-                caller_expected_snapshot_id: None,
+                snapshot_properties: Default::default(),
                 commit_id: None,
                 lakehouse_table: None,
                 snapshot_update_kind: crate::operations::SnapshotUpdateKind::FastAppend,
+                commit_target: Default::default(),
                 schema: Some(schema),
                 partition_spec: Some(PartitionSpec::builder().with_spec_id(1).build()),
             };
@@ -976,6 +1138,7 @@ mod tests {
             )
             .await
             .expect_err("unsupported metadata codec must fail before publication");
+            assert!(matches!(&error, DataFusionError::Plan(_)));
             assert!(
                 error
                     .to_string()
@@ -991,223 +1154,6 @@ mod tests {
                 remaining.is_empty(),
                 "snapshot artifacts remain after metadata preparation failed: {remaining:?}"
             );
-        });
-    }
-
-    fn publication_schema() -> IcebergSchema {
-        IcebergSchema::builder()
-            .with_schema_id(1)
-            .with_fields([Arc::new(NestedField::required(
-                1,
-                "id",
-                Type::Primitive(PrimitiveType::Int),
-            ))])
-            .build()
-            .expect("schema")
-    }
-
-    fn publication_commit_info(table_url: &Url) -> IcebergCommitInfo {
-        IcebergCommitInfo {
-            table_uri: table_url.to_string(),
-            row_count: 0,
-            data_files: vec![],
-            delete_files: vec![],
-            manifest_path: String::new(),
-            manifest_list_path: String::new(),
-            updates: vec![],
-            requirements: vec![],
-            table_properties: vec![("format-version".to_string(), "2".to_string())],
-            snapshot_properties: vec![
-                ("hoist.plan-digest".to_string(), "sha256:AbC".to_string()),
-                (
-                    "hoist.publication-id".to_string(),
-                    "Publication-1".to_string(),
-                ),
-            ],
-            caller_expected_snapshot_id: None,
-            commit_id: None,
-            lakehouse_table: None,
-            snapshot_update_kind: crate::operations::SnapshotUpdateKind::FastAppend,
-            schema: Some(publication_schema()),
-            partition_spec: Some(PartitionSpec::builder().with_spec_id(1).build()),
-        }
-    }
-
-    fn assert_publication_properties(metadata: &TableMetadata) {
-        let snapshot = metadata.current_snapshot().expect("current snapshot");
-        assert_eq!(
-            snapshot
-                .summary
-                .additional_properties
-                .get("hoist.plan-digest"),
-            Some(&"sha256:AbC".to_string())
-        );
-        assert_eq!(
-            snapshot
-                .summary
-                .additional_properties
-                .get("hoist.publication-id"),
-            Some(&"Publication-1".to_string())
-        );
-    }
-
-    async fn object_paths(store: &object_store::memory::InMemory) -> Vec<String> {
-        let mut paths = store
-            .list(None)
-            .map_ok(|object| object.location.to_string())
-            .try_collect::<Vec<_>>()
-            .await
-            .expect("list objects");
-        paths.sort();
-        paths
-    }
-
-    #[test]
-    fn new_table_bootstrap_styles_preserve_snapshot_properties() {
-        futures::executor::block_on(async {
-            for (style, suffix) in [
-                (NewTableMetadataStyle::Hadoop, "hadoop"),
-                (NewTableMetadataStyle::Uuid, "uuid"),
-            ] {
-                let table_url = Url::parse(&format!(
-                    "file:///tmp/bootstrap-snapshot-properties-{suffix}/"
-                ))
-                .expect("table URL");
-                let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-                let store_ctx = StoreContext::new(store, &table_url).expect("store context");
-                let commit_info = publication_commit_info(&table_url);
-
-                let result =
-                    bootstrap_new_table_with_style(&table_url, &store_ctx, &commit_info, style)
-                        .await
-                        .expect("new-table bootstrap");
-
-                assert_publication_properties(&result.table_metadata);
-            }
-        });
-    }
-
-    #[test]
-    fn existing_empty_table_bootstrap_preserves_snapshot_properties() {
-        futures::executor::block_on(async {
-            let table_url = Url::parse("file:///tmp/existing-empty-bootstrap-snapshot-properties/")
-                .expect("table URL");
-            let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-            let store_ctx = StoreContext::new(store, &table_url).expect("store context");
-            let empty = bootstrap_empty_table_metadata(
-                &table_url,
-                &store_ctx,
-                publication_schema(),
-                PartitionSpec::builder().with_spec_id(1).build(),
-                &[("format-version".to_string(), "2".to_string())],
-                NewTableMetadataStyle::Hadoop,
-            )
-            .await
-            .expect("empty table metadata");
-            let commit_info = publication_commit_info(&table_url);
-
-            let result = bootstrap_first_snapshot(
-                &table_url,
-                &store_ctx,
-                &commit_info,
-                empty.table_metadata,
-                &empty.metadata_file,
-                None,
-                PersistStrategy::NewVersion,
-            )
-            .await
-            .expect("first-snapshot bootstrap");
-
-            assert_publication_properties(&result.table_metadata);
-        });
-    }
-
-    #[test]
-    fn bootstrap_cleanup_removes_uncommitted_metadata_and_snapshot_artifacts() {
-        futures::executor::block_on(async {
-            let table_url = Url::parse("file:///tmp/bootstrap-cleanup/").expect("table URL");
-            let memory_store = Arc::new(object_store::memory::InMemory::new());
-            let store: Arc<dyn ObjectStore> = memory_store.clone();
-            let store_ctx = StoreContext::new(store, &table_url).expect("store context");
-            let commit_info = publication_commit_info(&table_url);
-
-            let result = bootstrap_new_table_with_style(
-                &table_url,
-                &store_ctx,
-                &commit_info,
-                NewTableMetadataStyle::Uuid,
-            )
-            .await
-            .expect("new-table bootstrap");
-            let created = object_paths(&memory_store).await;
-            assert!(created.iter().any(|path| path.ends_with(".metadata.json")));
-            assert!(created.iter().any(|path| path.contains("metadata/snap-")));
-
-            result
-                .cleanup(&store_ctx)
-                .await
-                .expect("clean up uncommitted bootstrap");
-
-            let remaining = object_paths(&memory_store).await;
-            assert!(
-                remaining
-                    .iter()
-                    .all(|path| path.ends_with("metadata/version-hint.text")),
-                "uncommitted bootstrap artifacts remain: {remaining:?}"
-            );
-        });
-    }
-
-    #[test]
-    fn first_snapshot_bootstrap_never_replaces_a_concurrent_metadata_version() {
-        futures::executor::block_on(async {
-            let table_url =
-                Url::parse("file:///tmp/bootstrap-concurrent-version/").expect("table URL");
-            let memory_store = Arc::new(object_store::memory::InMemory::new());
-            let store: Arc<dyn ObjectStore> = memory_store.clone();
-            let store_ctx = StoreContext::new(store, &table_url).expect("store context");
-            let empty = bootstrap_empty_table_metadata(
-                &table_url,
-                &store_ctx,
-                publication_schema(),
-                PartitionSpec::builder().with_spec_id(1).build(),
-                &[("format-version".to_string(), "2".to_string())],
-                NewTableMetadataStyle::Hadoop,
-            )
-            .await
-            .expect("empty table metadata");
-            let concurrent_path = Path::from("metadata/v2.metadata.json");
-            let concurrent_bytes = Bytes::from_static(b"concurrent metadata");
-            store_ctx
-                .prefixed
-                .put(&concurrent_path, PutPayload::from(concurrent_bytes.clone()))
-                .await
-                .expect("stage concurrent metadata version");
-            let before = object_paths(&memory_store).await;
-
-            let error = bootstrap_first_snapshot(
-                &table_url,
-                &store_ctx,
-                &publication_commit_info(&table_url),
-                empty.table_metadata,
-                &empty.metadata_file,
-                None,
-                PersistStrategy::NewVersion,
-            )
-            .await
-            .expect_err("an existing metadata version must not be replaced");
-
-            assert!(is_bootstrap_metadata_conflict(&error));
-            assert_eq!(object_paths(&memory_store).await, before);
-            let bytes = store_ctx
-                .prefixed
-                .get(&concurrent_path)
-                .await
-                .expect("concurrent metadata")
-                .bytes()
-                .await
-                .expect("concurrent metadata bytes");
-            assert_eq!(bytes, concurrent_bytes);
         });
     }
 
