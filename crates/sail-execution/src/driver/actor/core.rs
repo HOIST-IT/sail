@@ -165,6 +165,9 @@ impl Actor for DriverActor {
             DriverMessage::ProbeLostWorker { worker_id, instant } => {
                 self.handle_probe_lost_worker(ctx, worker_id, instant)
             }
+            DriverMessage::ReleaseInitialPlacementHold => {
+                self.handle_release_initial_placement_hold(ctx)
+            }
             DriverMessage::ExecuteJob {
                 plan,
                 context,

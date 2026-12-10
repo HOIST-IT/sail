@@ -57,6 +57,23 @@ impl TaskAssigner {
         }
     }
 
+    /// Keeps task regions that need worker task slots in the queue until
+    /// [Self::release_hold] is called. The queue is still served in order, so a
+    /// task region that runs on the driver only is assigned during the hold when
+    /// it is at the front of the queue, and waits when a held region is ahead of
+    /// it.
+    pub fn hold(&mut self) {
+        self.hold_worker_placement = true;
+    }
+
+    pub fn release_hold(&mut self) {
+        self.hold_worker_placement = false;
+    }
+
+    pub fn is_holding(&self) -> bool {
+        self.hold_worker_placement
+    }
+
     pub fn activate_worker(&mut self, worker_id: WorkerId) {
         let resource = WorkerResource::Active {
             task_slots: vec![TaskSlot::default(); self.options.worker_task_slots],
@@ -122,6 +139,18 @@ impl TaskAssigner {
         let mut assigner = self.build_worker_task_slot_assigner();
 
         while let Some(region) = self.task_queue.pop_front() {
+            if self.hold_worker_placement
+                && region
+                    .tasks
+                    .iter()
+                    .any(|(placement, _)| matches!(placement, TaskPlacement::Worker))
+            {
+                // Worker placement is held, so the region waits at the front
+                // of the queue in the same way as when worker task slots are
+                // insufficient, and so do the regions behind it.
+                self.task_queue.push_front(region);
+                break;
+            }
             match assigner.try_assign_task_region(region) {
                 Ok(x) => assignments.extend(x),
                 Err(region) => {
@@ -540,6 +569,20 @@ mod tests {
         assert!(assigner.enqueue_tasks(&region).is_ok());
         assigner.activate_worker(WorkerId::from(1));
         assert_eq!(assigner.assign_tasks().len(), 2);
+    }
+
+    #[test]
+    fn driver_regions_are_assigned_while_worker_placement_is_held() {
+        let mut assigner = task_assigner(16, 4);
+        assigner.hold();
+        let mut region = worker_region(1);
+        region.tasks[0].0 = TaskPlacement::Driver;
+        assert!(assigner.enqueue_tasks(&region).is_ok());
+
+        let assignments = assigner.assign_tasks();
+        assert_eq!(assignments.len(), 1);
+        assert!(matches!(assignments[0].assignment, TaskAssignment::Driver));
+        assert!(assigner.task_queue.is_empty());
     }
 
     #[test]

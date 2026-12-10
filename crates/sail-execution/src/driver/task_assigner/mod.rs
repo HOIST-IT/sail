@@ -29,6 +29,11 @@ pub struct TaskAssigner {
     task_assignments: IndexMap<TaskKey, TaskAssignment>,
     /// Pending task regions waiting to be assigned to available driver or worker slots.
     task_queue: VecDeque<TaskRegion>,
+    /// Whether task regions that need worker task slots wait in the queue.
+    /// The driver holds placement once, while the initial workers register,
+    /// so that the first task region is spread across them instead of landing
+    /// on the first worker that registers.
+    hold_worker_placement: bool,
 }
 
 impl TaskAssigner {
@@ -39,6 +44,7 @@ impl TaskAssigner {
             workers: IndexMap::new(),
             task_assignments: IndexMap::new(),
             task_queue: VecDeque::new(),
+            hold_worker_placement: false,
         }
     }
 }

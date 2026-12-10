@@ -57,6 +57,9 @@ pub enum DriverMessage {
         worker_id: WorkerId,
         instant: Instant,
     },
+    /// Ends the hold on worker placement for the initial workers when they
+    /// have not all registered or failed in time.
+    ReleaseInitialPlacementHold,
     ExecuteJob {
         plan: Arc<dyn ExecutionPlan>,
         context: Arc<TaskContext>,
@@ -157,6 +160,7 @@ impl SpanAssociation for DriverMessage {
             DriverMessage::RetryWorkerDemand { .. } => "RetryWorkerDemand",
             DriverMessage::ProbeIdleWorker { .. } => "ProbeIdleWorker",
             DriverMessage::ProbeLostWorker { .. } => "ProbeLostWorker",
+            DriverMessage::ReleaseInitialPlacementHold => "ReleaseInitialPlacementHold",
             DriverMessage::ExecuteJob { .. } => "ExecuteJob",
             DriverMessage::CleanUpJob { .. } => "CleanUpJob",
             DriverMessage::UpdateTask { .. } => "UpdateTask",
@@ -207,6 +211,7 @@ impl SpanAssociation for DriverMessage {
             DriverMessage::RetryWorkerDemand { request } => {
                 p.push((SpanAttribute::RETRY_ATTEMPT, request.attempt.to_string()));
             }
+            DriverMessage::ReleaseInitialPlacementHold => {}
             DriverMessage::ExecuteJob {
                 plan: _,
                 context: _,

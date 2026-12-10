@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
@@ -63,6 +64,7 @@ impl DriverActor {
                 .and_then(|requests| self.start_worker_launch(ctx, requests))
                 .inspect(|_| {
                     self.activated = true;
+                    self.hold_initial_placement(ctx, count);
                 })
         };
         if result.send(output).is_err() {
@@ -84,6 +86,7 @@ impl DriverActor {
         if out.is_ok() {
             self.worker_scaler.worker_registered(worker_id);
             self.task_assigner.activate_worker(worker_id);
+            self.release_initial_placement_hold_if_ready("the last initial worker registered");
             self.run_tasks(ctx);
             self.reconcile_worker_demands(ctx);
         }
@@ -168,6 +171,20 @@ impl DriverActor {
                 Some("worker has been idle for too long".to_string()),
             );
             self.task_assigner.deactivate_worker(worker_id);
+        }
+        ActorAction::Continue
+    }
+
+    pub(super) fn handle_release_initial_placement_hold(
+        &mut self,
+        ctx: &mut ActorContext<Self>,
+    ) -> ActorAction {
+        if self.task_assigner.is_holding() {
+            self.release_initial_placement_hold(
+                "the wait for the initial workers to register timed out",
+            );
+            self.run_tasks(ctx);
+            self.reconcile_worker_demands(ctx);
         }
         ActorAction::Continue
     }
@@ -893,7 +910,71 @@ impl DriverActor {
             );
             ctx.send_with_delay(DriverMessage::RetryWorkerDemand { request }, request.delay);
         }
+        if self.release_initial_placement_hold_if_ready(
+            "the last initial worker launch ran out of retries",
+        ) {
+            self.run_tasks(ctx);
+        }
         self.reconcile_worker_demands(ctx);
+    }
+
+    /// Holds worker placement while the initial workers register, so that the
+    /// first task region is spread across them. Workers register one after
+    /// another, and without the hold the first worker to register would take
+    /// every task that fits in its task slots.
+    ///
+    /// The hold ends when every initial worker has registered or run out of
+    /// launch retries, or after [initial_placement_hold_delay], whichever comes
+    /// first.
+    fn hold_initial_placement(&mut self, ctx: &mut ActorContext<Self>, initial_count: usize) {
+        let Some(delay) = initial_placement_hold_delay(
+            initial_count,
+            self.options.worker_launch_timeout,
+            self.options.worker_max_idle_time,
+        ) else {
+            return;
+        };
+        info!(
+            "holding worker placement until {initial_count} initial workers register, for at most {delay:?}"
+        );
+        self.task_assigner.hold();
+        ctx.send_with_delay(DriverMessage::ReleaseInitialPlacementHold, delay);
+    }
+
+    /// Releases the hold on worker placement when no initial worker is still
+    /// launching. Returns whether the hold was released.
+    fn release_initial_placement_hold_if_ready(&mut self, reason: &str) -> bool {
+        if self.task_assigner.is_holding() && !self.worker_scaler.has_initial_worker_demands() {
+            self.release_initial_placement_hold(reason);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn release_initial_placement_hold(&mut self, reason: &str) {
+        info!("releasing the worker placement hold since {reason}");
+        self.task_assigner.release_hold();
+    }
+}
+
+/// Returns how long the driver holds worker placement for the initial workers
+/// at most, or [None] when it does not hold placement.
+///
+/// The delay is the worker launch timeout or the worker idle time, whichever is
+/// shorter. It is at most the idle time since a worker that registers early is
+/// idle during the hold and would be stopped otherwise. There is no hold when
+/// the driver starts no initial workers or when the delay is zero.
+fn initial_placement_hold_delay(
+    initial_count: usize,
+    worker_launch_timeout: Duration,
+    worker_max_idle_time: Duration,
+) -> Option<Duration> {
+    let delay = worker_launch_timeout.min(worker_max_idle_time);
+    if initial_count == 0 || delay.is_zero() {
+        None
+    } else {
+        Some(delay)
     }
 }
 
@@ -907,18 +988,308 @@ mod tests {
     use datafusion::datasource::object_store::ObjectStoreUrl;
     use datafusion::prelude::SessionContext;
     use futures::TryStreamExt;
+    use futures::future::BoxFuture;
     use object_store::memory::InMemory;
     use object_store::path::Path as ObjectPath;
     use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
-    use sail_common::actor::{Actor, ActorContext, ActorSystem};
+    use sail_common::actor::{Actor, ActorContext, ActorSystem, DetachedMailbox};
+    use sail_common::config::{
+        AppConfig, ClusterConfig, FixedRetryStrategy, RetryStrategy, SystemCatalogStore,
+    };
+    use sail_common::runtime::RuntimeHandle;
     use sail_data_source::listing::commit::FileWriteCommitExec;
     use url::Url;
     use uuid::Uuid;
 
-    use crate::driver::job_scheduler::test_driver_args;
+    use super::initial_placement_hold_delay;
+    use crate::driver::job_scheduler::{event_reporter, test_driver_args};
     use crate::driver::output::JobOutputOutcome;
-    use crate::driver::{DriverActor, TaskStatus};
-    use crate::id::TaskKey;
+    use crate::driver::{DriverActor, DriverComponents, DriverMessage, DriverOptions, TaskStatus};
+    use crate::error::ExecutionResult;
+    use crate::id::{DriverId, JobId, TaskKey, WorkerId};
+    use crate::job_graph::TaskPlacement;
+    use crate::task::scheduling::{TaskOutputKind, TaskRegion, TaskSet, TaskSetEntry};
+    use crate::worker_manager::{WorkerLaunchOptions, WorkerManager};
+
+    /// Records the workers the driver launches and starts none of them,
+    /// so that a test registers or fails each worker itself.
+    struct RecordingWorkerManager {
+        launched: Arc<std::sync::Mutex<Vec<WorkerId>>>,
+    }
+
+    #[tonic::async_trait]
+    impl WorkerManager for RecordingWorkerManager {
+        fn launch_worker(
+            &self,
+            _system: &mut ActorSystem,
+            id: WorkerId,
+            _options: WorkerLaunchOptions,
+        ) -> BoxFuture<'static, ExecutionResult<()>> {
+            self.launched
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(id);
+            Box::pin(std::future::ready(Ok(())))
+        }
+
+        async fn stop(&self) -> ExecutionResult<()> {
+            Ok(())
+        }
+    }
+
+    struct PlacementHoldTest {
+        ctx: ActorContext<DriverActor>,
+        /// Keeps the messages the driver sends to itself, which are not handled.
+        mailbox: DetachedMailbox<DriverMessage>,
+        actor: DriverActor,
+        launched: Arc<std::sync::Mutex<Vec<WorkerId>>>,
+    }
+
+    impl PlacementHoldTest {
+        fn new(
+            configure: impl FnOnce(&mut ClusterConfig),
+        ) -> Result<Self, Box<dyn std::error::Error>> {
+            let (ctx, mailbox) = ActorContext::detached();
+            let mut config = AppConfig::load()?;
+            config.catalog.system.store = SystemCatalogStore::Memory;
+            config.telemetry.disable();
+            config.cluster.worker_task_slots = 16;
+            config.cluster.worker_max_count = 4;
+            configure(&mut config.cluster);
+            let options = DriverOptions::try_new(
+                &config,
+                RuntimeHandle::current(),
+                "driver-placement-hold".into(),
+                DriverId::from(1),
+                0,
+            )?;
+            let launched = Arc::new(std::sync::Mutex::new(vec![]));
+            let components = DriverComponents {
+                worker_manager: Box::new(RecordingWorkerManager {
+                    launched: Arc::clone(&launched),
+                }),
+                event_reporter: event_reporter(&config)?,
+            };
+            Ok(Self {
+                ctx,
+                mailbox,
+                actor: DriverActor::new((options, components)),
+                launched,
+            })
+        }
+
+        fn activate(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+            let (tx, mut rx) = tokio::sync::oneshot::channel();
+            let _ = self.actor.handle_activate(&mut self.ctx, tx);
+            rx.try_recv()??;
+            Ok(())
+        }
+
+        /// Lets the time pass and the messages that are due arrive in the mailbox.
+        /// A delayed message sets its deadline when its task first runs, so the
+        /// spawned tasks run before the time passes too.
+        async fn advance(&self, duration: Duration) {
+            Self::run_spawned_tasks().await;
+            tokio::time::advance(duration).await;
+            Self::run_spawned_tasks().await;
+        }
+
+        async fn run_spawned_tasks() {
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+        }
+
+        /// Takes the messages that arrived and counts the placement hold releases.
+        fn take_hold_releases(&mut self) -> usize {
+            std::iter::from_fn(|| self.mailbox.try_recv())
+                .filter(|message| matches!(message, DriverMessage::ReleaseInitialPlacementHold))
+                .count()
+        }
+
+        fn launched(&self) -> Vec<WorkerId> {
+            self.launched
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        }
+
+        fn register(&mut self, worker_id: WorkerId) -> Result<(), Box<dyn std::error::Error>> {
+            let (tx, mut rx) = tokio::sync::oneshot::channel();
+            let _ = self.actor.handle_register_worker(
+                &mut self.ctx,
+                worker_id,
+                "localhost".into(),
+                1,
+                tx,
+            );
+            rx.try_recv()??;
+            Ok(())
+        }
+
+        /// Queues a task region of `tasks` worker tasks.
+        fn enqueue(&mut self, tasks: usize) -> Result<(), Box<dyn std::error::Error>> {
+            let region = TaskRegion {
+                tasks: (0..tasks)
+                    .map(|partition| {
+                        (
+                            TaskPlacement::Worker,
+                            TaskSet {
+                                entries: vec![TaskSetEntry {
+                                    key: TaskKey {
+                                        job_id: JobId::from(1),
+                                        stage: 0,
+                                        partition,
+                                        attempt: 0,
+                                    },
+                                    output: TaskOutputKind::Local,
+                                }],
+                            },
+                        )
+                    })
+                    .collect(),
+            };
+            self.actor.task_assigner.enqueue_tasks(&region)?;
+            Ok(())
+        }
+
+        fn worker_task_counts(&self, worker_ids: &[WorkerId]) -> Vec<usize> {
+            worker_ids
+                .iter()
+                .map(|id| self.actor.task_assigner.find_worker_tasks(*id).len())
+                .collect()
+        }
+    }
+
+    #[test]
+    fn no_placement_hold_without_initial_workers() {
+        let delay = Duration::from_secs(60);
+        assert_eq!(initial_placement_hold_delay(0, delay, delay), None);
+    }
+
+    #[test]
+    fn no_placement_hold_with_zero_timeouts() {
+        assert_eq!(
+            initial_placement_hold_delay(4, Duration::ZERO, Duration::ZERO),
+            None
+        );
+    }
+
+    #[test]
+    fn placement_hold_ends_at_the_launch_timeout_when_it_is_shorter() {
+        assert_eq!(
+            initial_placement_hold_delay(4, Duration::from_secs(30), Duration::from_secs(60)),
+            Some(Duration::from_secs(30))
+        );
+    }
+
+    #[test]
+    fn placement_hold_ends_at_the_idle_time_when_it_is_shorter() {
+        assert_eq!(
+            initial_placement_hold_delay(4, Duration::from_secs(60), Duration::from_secs(30)),
+            Some(Duration::from_secs(30))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn activation_holds_placement_and_schedules_its_release()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut test = PlacementHoldTest::new(|cluster| {
+            cluster.worker_initial_count = 4;
+            cluster.worker_launch_timeout_secs = 60;
+            cluster.worker_max_idle_time_secs = 60;
+        })?;
+        test.activate()?;
+        assert_eq!(test.launched().len(), 4);
+        assert!(test.actor.task_assigner.is_holding());
+
+        test.advance(Duration::from_secs(59)).await;
+        assert_eq!(test.take_hold_releases(), 0);
+        test.advance(Duration::from_secs(1)).await;
+        assert_eq!(test.take_hold_releases(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn first_region_waits_for_every_initial_worker() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut test = PlacementHoldTest::new(|cluster| cluster.worker_initial_count = 4)?;
+        test.activate()?;
+        let workers = test.launched();
+        test.enqueue(9)?;
+
+        for worker_id in &workers[..3] {
+            test.register(*worker_id)?;
+            assert_eq!(test.worker_task_counts(&workers), vec![0, 0, 0, 0]);
+        }
+        test.register(workers[3])?;
+        assert!(!test.actor.task_assigner.is_holding());
+        assert_eq!(test.worker_task_counts(&workers), vec![2, 2, 2, 3]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn exhausted_initial_worker_launch_releases_the_hold()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut test = PlacementHoldTest::new(|cluster| {
+            cluster.worker_initial_count = 2;
+            cluster.worker_launch_retry_strategy = RetryStrategy::Fixed(FixedRetryStrategy {
+                max_count: 0,
+                delay_secs: 0,
+            });
+        })?;
+        test.activate()?;
+        let workers = test.launched();
+        test.enqueue(9)?;
+        test.register(workers[0])?;
+        assert_eq!(test.worker_task_counts(&workers), vec![0, 0]);
+
+        let _ =
+            test.actor
+                .handle_worker_failed_to_start(&mut test.ctx, workers[1], "failed".into());
+        assert!(!test.actor.task_assigner.is_holding());
+        assert_eq!(test.worker_task_counts(&workers), vec![9, 0]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn release_message_places_the_held_regions() -> Result<(), Box<dyn std::error::Error>> {
+        let mut test = PlacementHoldTest::new(|cluster| cluster.worker_initial_count = 2)?;
+        test.activate()?;
+        let workers = test.launched();
+        test.enqueue(9)?;
+        test.register(workers[0])?;
+        assert!(test.actor.task_assigner.is_holding());
+
+        let _ = test
+            .actor
+            .handle_release_initial_placement_hold(&mut test.ctx);
+        assert!(!test.actor.task_assigner.is_holding());
+        assert_eq!(test.worker_task_counts(&workers), vec![9, 0]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn workers_launched_after_scaling_to_zero_are_not_held()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut test = PlacementHoldTest::new(|cluster| cluster.worker_initial_count = 1)?;
+        test.activate()?;
+        let _ = test
+            .actor
+            .handle_release_initial_placement_hold(&mut test.ctx);
+        let first = test.launched();
+        test.register(first[0])?;
+        test.actor.task_assigner.deactivate_worker(first[0]);
+
+        test.enqueue(9)?;
+        test.actor.reconcile_worker_demands(&mut test.ctx);
+        let launched = test.launched();
+        assert_eq!(launched.len(), 2);
+        assert!(!test.actor.task_assigner.is_holding());
+        test.register(launched[1])?;
+        assert_eq!(test.worker_task_counts(&launched[1..]), vec![9]);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn clean_up_job_and_late_terminal_tasks_sweep_staged_files_of_aborted_write()

@@ -112,6 +112,14 @@ impl WorkerScaler {
         })
     }
 
+    /// Returns whether an initial worker has neither registered nor run out of
+    /// launch retries.
+    pub fn has_initial_worker_demands(&self) -> bool {
+        self.demands
+            .values()
+            .any(|demand| matches!(demand.reason, WorkerDemandReason::Initial))
+    }
+
     fn create_demands(
         &mut self,
         count: usize,
@@ -251,5 +259,29 @@ mod tests {
         assert_eq!(scaler.request_initial_workers(2).unwrap().len(), 2);
         assert!(scaler.reconcile(2).unwrap().is_empty());
         assert_eq!(scaler.reconcile(3).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn initial_demands_remain_until_registered_or_exhausted() {
+        let mut scaler = worker_scaler(1);
+        // A task demand stays pending throughout.
+        assert_eq!(scaler.reconcile(1).unwrap().len(), 1);
+
+        let request = scaler.request_initial_workers(1).unwrap().pop().unwrap();
+        assert!(scaler.bind_worker(request, WorkerId::from(1)));
+        let retry = scaler.worker_failed(WorkerId::from(1)).unwrap();
+        assert!(scaler.has_initial_worker_demands());
+        let request = scaler.retry(retry).unwrap();
+        assert!(scaler.has_initial_worker_demands());
+        assert!(scaler.bind_worker(request, WorkerId::from(2)));
+        assert!(scaler.worker_failed(WorkerId::from(2)).is_none());
+        assert!(!scaler.has_initial_worker_demands());
+
+        let request = scaler.request_initial_workers(1).unwrap().pop().unwrap();
+        assert!(scaler.bind_worker(request, WorkerId::from(3)));
+        assert!(scaler.has_initial_worker_demands());
+        assert!(scaler.worker_registered(WorkerId::from(3)));
+        assert!(!scaler.has_initial_worker_demands());
+        assert!(scaler.has_pending_worker_demands());
     }
 }
