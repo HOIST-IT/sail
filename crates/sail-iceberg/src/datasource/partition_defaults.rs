@@ -57,6 +57,14 @@ impl IdentityPartitionDefaults {
             let Some(field) = schema.field_by_id(partition_field.source_id) else {
                 continue;
             };
+            // Metrics are only recorded for columns stored in the file, and a stored column
+            // needs no default. Leaving it out lets files of every partition value share one
+            // scan rather than one scan per value.
+            if file.column_sizes.contains_key(&field.id)
+                || file.value_counts.contains_key(&field.id)
+            {
+                continue;
+            }
             let value = file.partition.get(index).ok_or_else(|| {
                 plan_datafusion_err!(
                     "Missing Iceberg partition value for {}",
@@ -362,6 +370,56 @@ mod tests {
         let mut writer = ArrowWriter::try_new(Vec::new(), schema, None)?;
         writer.write(&batch)?;
         Ok(writer.into_inner()?)
+    }
+
+    #[test]
+    fn only_files_without_the_source_column_carry_a_partition_default() -> Result<()> {
+        use crate::spec::types::values::Literal;
+        use crate::spec::types::{NestedField, PrimitiveLiteral, PrimitiveType, Type};
+
+        let schema = crate::spec::Schema::builder()
+            .with_schema_id(0)
+            .with_fields([Arc::new(NestedField::optional(
+                1,
+                "p",
+                Type::Primitive(PrimitiveType::Int),
+            ))])
+            .build()
+            .map_err(|error| plan_datafusion_err!("{error}"))?;
+        let specs = [PartitionSpec::builder()
+            .with_spec_id(0)
+            .add_field(1, "p", Transform::Identity)
+            .build()];
+        let file = |partition: Option<i32>, sizes: &[(i32, u64)]| -> Result<DataFile> {
+            let mut file: DataFile = serde_json::from_value(serde_json::json!({
+                "content": "DATA", "file_path": "data.parquet", "file_format": "PARQUET",
+                "partition": [], "record_count": 1, "file_size_in_bytes": 1,
+                "partition_spec_id": 0
+            }))
+            .map_err(|error| plan_datafusion_err!("{error}"))?;
+            file.partition =
+                vec![partition.map(|value| Literal::Primitive(PrimitiveLiteral::Int(value)))];
+            file.column_sizes = sizes.iter().copied().collect();
+            Ok(file)
+        };
+        let defaults =
+            |file: DataFile| IdentityPartitionDefaults::from_file(&file, &specs, &schema);
+
+        assert_eq!(defaults(file(Some(3), &[(1, 10)])?)?.0, BTreeMap::new());
+        assert_eq!(defaults(file(None, &[(1, 10)])?)?.0, BTreeMap::new());
+        // Either metric shows that the file stores the column.
+        let mut counted = file(Some(3), &[])?;
+        counted.value_counts = std::collections::HashMap::from([(1, 1)]);
+        assert_eq!(defaults(counted)?.0, BTreeMap::new());
+        assert_eq!(
+            defaults(file(Some(3), &[(2, 10)])?)?.0,
+            BTreeMap::from([(1, encode_field_default(&ScalarValue::Int32(Some(3)))?)])
+        );
+        assert_eq!(
+            defaults(file(None, &[])?)?.0,
+            BTreeMap::from([(1, encode_field_default(&ScalarValue::Int32(None))?)])
+        );
+        Ok(())
     }
 
     #[tokio::test]
