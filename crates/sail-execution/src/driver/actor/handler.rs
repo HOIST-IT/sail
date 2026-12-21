@@ -1133,7 +1133,11 @@ mod tests {
             Ok(Self {
                 ctx,
                 mailbox,
-                actor: DriverActor::new((options, components)),
+                actor: DriverActor::new((
+                    options,
+                    components,
+                    Arc::new(std::sync::OnceLock::new()),
+                )),
                 launched,
             })
         }
