@@ -33,7 +33,7 @@ Feature: CREATE TABLE default location
       | 2  | Bob   |
     Then file tree in db_location matches
       """
-      📂 my_table-<uuid>
+      📂 my_table
         📄 part-<id>.<codec>.parquet
       """
 
@@ -70,7 +70,7 @@ Feature: CREATE TABLE default location
       | 3  | Charlie | 30.25 |
     Then file tree in db_location matches
       """
-      📂 ctas_table-<uuid>
+      📂 ctas_table
         📄 part-<id>.<codec>.parquet
       """
 
@@ -105,7 +105,7 @@ Feature: CREATE TABLE default location
       | 2  |
     Then file tree in db_location matches
       """
-      📂 myu+0040table-<uuid>
+      📂 myu+0040table
         📄 part-<id>.<codec>.parquet
       """
 
