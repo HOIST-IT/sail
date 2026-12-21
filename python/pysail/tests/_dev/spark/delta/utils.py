@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import uuid
 from contextlib import contextmanager
 from urllib.parse import quote
 from urllib.request import url2pathname
@@ -98,6 +99,10 @@ def write_delta_with_row_groups(path, column_mapping, include_stats, *, value_pa
     (log / "00000000000000000000.json").write_text("".join(json.dumps(action) + "\n" for action in actions))
 
 
+def _table_name(prefix: str) -> str:
+    return f"{prefix}_{uuid.uuid4().hex[:8]}"
+
+
 def _commits(path):
     return {
         int(file.stem): [json.loads(line) for line in file.read_text().splitlines()]
@@ -121,6 +126,21 @@ def _active_files(path):
             if "add" in action:
                 files[identity(action["add"])] = action["add"]
     return [Row(**{"deletionVector": None, **add}) for add in files.values()]
+
+
+def _check_parquet_pages(path, add, *, v2):
+    file = path / add.path
+    assert file.stat().st_size == add.size
+    parquet = pq.ParquetFile(file, page_checksum_verification=True)
+    with file.open("rb") as stream:
+        for index in range(parquet.num_row_groups):
+            group = parquet.metadata.row_group(index)
+            for column in range(group.num_columns):
+                stream.seek(group.column(column).data_page_offset)
+                # Thrift Compact PageHeader.type (field 1, I32), followed by zigzag
+                # encoded DATA_PAGE (0) or DATA_PAGE_V2 (3).
+                assert stream.read(2) == (b"\x15\x06" if v2 else b"\x15\x00")
+    return parquet.read().to_pylist()
 
 
 def _paths(rows):

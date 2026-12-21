@@ -35,6 +35,8 @@ pub(crate) struct ManifestScope {
 pub(crate) struct EntrySelection {
     pub statuses: Vec<ManifestStatus>,
     pub content: Option<DataContentType>,
+    #[serde(default)]
+    pub exclude_data: bool,
 }
 
 impl EntrySelection {
@@ -42,6 +44,43 @@ impl EntrySelection {
         Self {
             statuses: vec![ManifestStatus::Added, ManifestStatus::Existing],
             content: None,
+            exclude_data: false,
+        }
+    }
+
+    pub(crate) fn live_data() -> Self {
+        Self {
+            statuses: vec![ManifestStatus::Added, ManifestStatus::Existing],
+            content: Some(DataContentType::Data),
+            exclude_data: false,
+        }
+    }
+
+    pub(crate) fn live_deletes() -> Self {
+        Self {
+            statuses: vec![ManifestStatus::Added, ManifestStatus::Existing],
+            content: None,
+            exclude_data: true,
+        }
+    }
+
+    pub(crate) fn live_position_deletes() -> Self {
+        Self {
+            statuses: vec![ManifestStatus::Added, ManifestStatus::Existing],
+            content: Some(DataContentType::PositionDeletes),
+            exclude_data: false,
+        }
+    }
+
+    pub(crate) fn all() -> Self {
+        Self {
+            statuses: vec![
+                ManifestStatus::Added,
+                ManifestStatus::Existing,
+                ManifestStatus::Deleted,
+            ],
+            content: None,
+            exclude_data: false,
         }
     }
 
@@ -50,6 +89,7 @@ impl EntrySelection {
             && self
                 .content
                 .is_none_or(|content| content == entry.data_file.content)
+            && (!self.exclude_data || entry.data_file.content != DataContentType::Data)
     }
 }
 
@@ -63,7 +103,7 @@ pub(crate) async fn scan_manifests(
         store,
         metadata,
         scope,
-        &mut ManifestReadBudget::new(u64::MAX, usize::MAX),
+        &ManifestReadBudget::new(u64::MAX, usize::MAX),
     )
     .await
 }
@@ -72,7 +112,7 @@ pub(crate) async fn scan_manifests_with_budget(
     store: &StoreContext,
     metadata: &TableMetadata,
     scope: &ManifestScope,
-    input: &mut ManifestReadBudget,
+    input: &ManifestReadBudget,
 ) -> Result<Vec<ManifestFile>> {
     let snapshots = match scope.snapshots {
         SnapshotScope::Current => metadata.current_snapshot().into_iter().collect::<Vec<_>>(),
@@ -85,8 +125,13 @@ pub(crate) async fn scan_manifests_with_budget(
     };
     let mut paths = HashSet::new();
     let mut manifests = vec![];
-    for snapshot in snapshots {
-        let list = load_snapshot_manifest_list_with_budget(store, snapshot, input).await?;
+    let list_futures: Vec<_> = snapshots
+        .into_iter()
+        .map(|snapshot| load_snapshot_manifest_list_with_budget(store, snapshot, input))
+        .collect();
+    let mut lists =
+        stream::iter(list_futures).buffered(crate::io::DEFAULT_MANIFEST_FETCH_CONCURRENCY);
+    while let Some(list) = lists.try_next().await? {
         for manifest in list.into_entries() {
             if scope
                 .content
@@ -188,6 +233,7 @@ pub(crate) async fn collect_live_files<T: Send>(
     .await
 }
 
+#[cfg(test)]
 pub(crate) async fn collect_live_files_for_snapshot<T: Send>(
     store: &StoreContext,
     metadata: &TableMetadata,
@@ -205,6 +251,24 @@ pub(crate) async fn collect_live_files_for_snapshot<T: Send>(
     .await
 }
 
+pub(crate) async fn collect_live_entries_for_snapshot<T: Send>(
+    store: &StoreContext,
+    metadata: &TableMetadata,
+    snapshot_id: i64,
+    concurrency: usize,
+    select: impl Fn(ManifestEntry) -> Result<Option<T>> + Sync,
+) -> Result<Vec<T>> {
+    collect_live_entries_with_scope(
+        store,
+        metadata,
+        SnapshotScope::Snapshot(snapshot_id),
+        concurrency,
+        select,
+    )
+    .await
+}
+
+#[cfg(test)]
 pub(crate) async fn collect_live_entries<T: Send>(
     store: &StoreContext,
     metadata: &TableMetadata,
