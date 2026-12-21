@@ -1458,26 +1458,133 @@ mod tests {
 
     use datafusion::execution::SessionStateBuilder;
     use datafusion::prelude::SessionContext;
+    use sail_catalog::error::CatalogResult;
     use sail_catalog::manager::{CatalogManager, CatalogManagerOptions};
-    use sail_catalog::provider::{CatalogProvider, CreateDatabaseOptions};
+    use sail_catalog::provider::{
+        AlterTableOptions, CatalogProvider, CreateDatabaseOptions, CreateTableOptions, CreateViewOptions,
+        DropDatabaseOptions, DropTableOptions, DropViewOptions, Namespace,
+    };
     use sail_catalog_memory::MemoryCatalogProvider;
     use sail_common::spec;
+    use sail_common_datafusion::catalog::{DatabaseStatus, TableStatus};
 
     use crate::config::PlanConfig;
     use crate::error::PlanResult;
     use crate::resolver::PlanResolver;
 
+    /// A catalog that keeps its tables outside the session, such as a REST catalog.
+    struct RemoteCatalog(MemoryCatalogProvider);
+
+    #[async_trait::async_trait]
+    impl CatalogProvider for RemoteCatalog {
+        fn get_name(&self) -> &str {
+            self.0.get_name()
+        }
+
+        fn default_namespace(&self) -> Namespace {
+            self.0.default_namespace()
+        }
+
+        async fn create_database(
+            &self,
+            database: &Namespace,
+            options: CreateDatabaseOptions,
+        ) -> CatalogResult<DatabaseStatus> {
+            self.0.create_database(database, options).await
+        }
+
+        async fn get_database(&self, database: &Namespace) -> CatalogResult<DatabaseStatus> {
+            self.0.get_database(database).await
+        }
+
+        async fn list_databases(
+            &self,
+            prefix: Option<&Namespace>,
+        ) -> CatalogResult<Vec<DatabaseStatus>> {
+            self.0.list_databases(prefix).await
+        }
+
+        async fn drop_database(
+            &self,
+            database: &Namespace,
+            options: DropDatabaseOptions,
+        ) -> CatalogResult<()> {
+            self.0.drop_database(database, options).await
+        }
+
+        async fn create_table(
+            &self,
+            database: &Namespace,
+            table: &str,
+            options: CreateTableOptions,
+        ) -> CatalogResult<TableStatus> {
+            self.0.create_table(database, table, options).await
+        }
+
+        async fn get_table(&self, database: &Namespace, table: &str) -> CatalogResult<TableStatus> {
+            self.0.get_table(database, table).await
+        }
+
+        async fn list_tables(&self, database: &Namespace) -> CatalogResult<Vec<TableStatus>> {
+            self.0.list_tables(database).await
+        }
+
+        async fn drop_table(
+            &self,
+            database: &Namespace,
+            table: &str,
+            options: DropTableOptions,
+        ) -> CatalogResult<()> {
+            self.0.drop_table(database, table, options).await
+        }
+
+        async fn alter_table(
+            &self,
+            database: &Namespace,
+            table: &str,
+            options: AlterTableOptions,
+        ) -> CatalogResult<()> {
+            self.0.alter_table(database, table, options).await
+        }
+
+        async fn create_view(
+            &self,
+            database: &Namespace,
+            view: &str,
+            options: CreateViewOptions,
+        ) -> CatalogResult<TableStatus> {
+            self.0.create_view(database, view, options).await
+        }
+
+        async fn get_view(&self, database: &Namespace, view: &str) -> CatalogResult<TableStatus> {
+            self.0.get_view(database, view).await
+        }
+
+        async fn list_views(&self, database: &Namespace) -> CatalogResult<Vec<TableStatus>> {
+            self.0.list_views(database).await
+        }
+
+        async fn drop_view(
+            &self,
+            database: &Namespace,
+            view: &str,
+            options: DropViewOptions,
+        ) -> CatalogResult<()> {
+            self.0.drop_view(database, view, options).await
+        }
+    }
+
     #[tokio::test]
-    async fn test_default_table_location_is_new_for_each_table_under_a_database_location()
+    async fn test_default_table_location_in_a_remote_catalog_is_new_for_each_table_under_a_database_location()
     -> PlanResult<()> {
         let catalog_manager = CatalogManager::try_new(CatalogManagerOptions {
             catalogs: HashMap::from([(
                 "sail".to_string(),
-                Arc::new(MemoryCatalogProvider::new(
+                Arc::new(RemoteCatalog(MemoryCatalogProvider::new(
                     "sail".to_string(),
                     vec![Arc::from("default")].try_into()?,
                     None,
-                )) as Arc<dyn CatalogProvider>,
+                ))) as Arc<dyn CatalogProvider>,
             )]),
             default_catalog: "sail".to_string(),
             default_database: vec!["default".to_string()],
@@ -1502,7 +1609,7 @@ mod tests {
 
         // A table dropped with PURGE is deleted by its location in the background,
         // so a table created again under the same name must not share that location.
-        // The memory catalog here is not session local, so no reservation guards the name.
+        // No reservation guards a name in a catalog outside the session.
         let (first, first_reservation) = resolver.resolve_default_table_location(&table).await?;
         let (second, second_reservation) = resolver.resolve_default_table_location(&table).await?;
         assert!(first_reservation.is_none() && second_reservation.is_none());

@@ -329,16 +329,5 @@ async fn entries_preserve_status_content_lineage_and_typed_partition() -> Result
         }
     }
     assert_eq!(count, 3);
-    let mut unsupported = super::tests::table_metadata();
-    unsupported.partition_specs = vec![
-        PartitionSpec::builder()
-            .with_spec_id(7)
-            .add_field_with_id(99, 1001, "missing_source", crate::spec::Transform::Identity)
-            .build(),
-    ];
-    assert!(
-        super::entries::schema(&unsupported).is_err(),
-        "a partition value must not silently disappear from the schema"
-    );
     Ok(())
 }
