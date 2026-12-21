@@ -1461,8 +1461,8 @@ mod tests {
     use sail_catalog::error::CatalogResult;
     use sail_catalog::manager::{CatalogManager, CatalogManagerOptions};
     use sail_catalog::provider::{
-        AlterTableOptions, CatalogProvider, CreateDatabaseOptions, CreateTableOptions, CreateViewOptions,
-        DropDatabaseOptions, DropTableOptions, DropViewOptions, Namespace,
+        AlterTableOptions, CatalogProvider, CreateDatabaseOptions, CreateTableOptions,
+        CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropViewOptions, Namespace,
     };
     use sail_catalog_memory::MemoryCatalogProvider;
     use sail_common::spec;
