@@ -6,12 +6,16 @@ use std::time::Duration;
 use futures::future::try_join_all;
 use sail_catalog::error::{CatalogError, CatalogObject, CatalogResult};
 use sail_catalog::hive_format::HiveCatalogFormat;
+use sail_catalog::lakehouse::StagedTableReplacement;
 use sail_catalog::provider::{
     AlterTableOptions, CatalogFilePartition, CatalogProvider, CreateDatabaseOptions,
     CreateTableColumnOptions, CreateTableMetadataRequirement, CreateTableMode, CreateTableOptions,
     CreateViewOptions, DropDatabaseOptions, DropTableOptions, DropViewOptions,
     LakeSourceCreateMetadataMode, Namespace, PartitionFileFormat, PartitionTransform,
     StageTableOptions, TablePublication, plain_lakehouse_create_table_metadata_requirement,
+};
+use sail_common_datafusion::catalog::managed::{
+    METADATA_LOCATION_UNDERSCORE_KEY, is_metadata_location_key,
 };
 use sail_common_datafusion::catalog::{
     DatabaseStatus, LakehouseOperation, ReplacementAuthority, TableKind, TableReplacement,
@@ -135,9 +139,9 @@ fn build_drop_table_request(purge: bool) -> DropTableRequest {
     });
 
     DropTableRequest {
-        // Sail treats HMS DROP TABLE as metadata-only and never requests
-        // physical data deletion via the HMS delete_data flag.
-        delete_data: false,
+        // Without PURGE, Sail keeps HMS DROP TABLE metadata-only.
+        // With PURGE, HMS requires delete_data=true alongside ifPurge=TRUE to purge managed data.
+        delete_data: purge,
         environment_context,
     }
 }
@@ -189,8 +193,16 @@ pub(crate) fn apply_alter_table_options(
                 table_name,
                 &properties,
             )?;
+            let iceberg = is_iceberg_table_parameters(hms_table.parameters.as_ref());
             let parameters = hms_table.parameters.get_or_insert_with(HashMap::new);
             for (key, value) in properties {
+                // Publish HiveCatalog's canonical key when advancing a legacy pointer.
+                if iceberg
+                    && key != METADATA_LOCATION_UNDERSCORE_KEY
+                    && is_metadata_location_key(&key)
+                {
+                    parameters.insert(METADATA_LOCATION_UNDERSCORE_KEY.into(), value.clone());
+                }
                 parameters.insert(key, value);
             }
         }
@@ -261,6 +273,7 @@ pub(crate) fn apply_alter_table_options(
                 "CHECK constraints are handled by lake sources".to_string(),
             ));
         }
+        AlterTableOptions::ClusterBy { .. } | AlterTableOptions::SyncIdentity { .. } => {}
     }
     Ok(())
 }
@@ -938,7 +951,12 @@ fn validate_create_table_options(
 #[async_trait::async_trait]
 impl CatalogProvider for HmsCatalogProvider {
     fn lakehouse_capabilities(&self) -> Vec<sail_catalog::lakehouse::LakehouseCapability> {
-        vec![sail_catalog::lakehouse::LakehouseCapability::IcebergImportRegistration]
+        use sail_catalog::lakehouse::LakehouseCapability;
+        vec![
+            LakehouseCapability::IcebergImportRegistration,
+            LakehouseCapability::IcebergSnapshotProperties,
+            LakehouseCapability::IcebergPointerGarbageCollection,
+        ]
     }
 
     fn get_name(&self) -> &str {
@@ -1170,7 +1188,7 @@ impl CatalogProvider for HmsCatalogProvider {
         database: &Namespace,
         table: &str,
         options: StageTableOptions,
-    ) -> CatalogResult<TableReplacement> {
+    ) -> CatalogResult<Option<StagedTableReplacement>> {
         let StageTableOptions::Definition(options) = options else {
             return Err(CatalogError::UnsupportedCapability(
                 "file-table migration or shallow clone in the HMS catalog".into(),
@@ -1230,18 +1248,8 @@ impl CatalogProvider for HmsCatalogProvider {
                         "relocating an Iceberg table during replacement".into(),
                     ));
                 }
-                let existing_metadata_location = hms_table
-                    .parameters
-                    .as_ref()
-                    .and_then(|parameters| {
-                        sail_common_datafusion::catalog::managed::metadata_location_value(
-                            parameters
-                                .iter()
-                                .map(|(key, value)| (key.as_str(), value.as_str())),
-                        )
-                        .map(ToString::to_string)
-                    })
-                    .ok_or_else(|| {
+                let existing_metadata_location =
+                    managed_table::observed_metadata_location(&hms_table).ok_or_else(|| {
                         CatalogError::InvalidArgument(
                             "Existing Iceberg table has no metadata location".into(),
                         )
@@ -1299,48 +1307,51 @@ impl CatalogProvider for HmsCatalogProvider {
             property_updates.push(("comment".to_string(), comment));
         }
 
-        Ok(TableReplacement {
-            migration_backup: None,
-            catalog_table,
-            authority: ReplacementAuthority::IcebergMetadataLocationCas {
-                metadata_location,
-                execution,
+        Ok(Some(StagedTableReplacement::without_credentials(
+            TableReplacement {
+                migration_backup: None,
+                catalog_table,
+                authority: ReplacementAuthority::IcebergMetadataLocationCas {
+                    ignore_if_exists: false,
+                    metadata_location,
+                    execution,
+                },
+                require_existing: options.mode.replace_requires_existing(),
+                existing,
+                columns: options
+                    .columns
+                    .into_iter()
+                    .map(|mut column| {
+                        if let Some(comment) = column.comment {
+                            column.metadata.entry("comment".into()).or_insert(comment);
+                        }
+                        if let Some(default) = column.default {
+                            column
+                                .metadata
+                                .entry(
+                                    sail_common_datafusion::column_features::ColumnFeatureKey::CurrentDefault
+                                        .as_str()
+                                        .into(),
+                                )
+                                .or_insert(default);
+                        }
+                        (
+                            column.name,
+                            column.data_type,
+                            column.nullable,
+                            column.metadata,
+                        )
+                    })
+                    .collect(),
+                location,
+                format: options.format,
+                partition_by: options.partition_by,
+                sort_by: options.sort_by,
+                properties,
+                property_updates,
+                is_external: options.is_external,
             },
-            require_existing: options.mode.replace_requires_existing(),
-            existing,
-            columns: options
-                .columns
-                .into_iter()
-                .map(|mut column| {
-                    if let Some(comment) = column.comment {
-                        column.metadata.entry("comment".into()).or_insert(comment);
-                    }
-                    if let Some(default) = column.default {
-                        column
-                            .metadata
-                            .entry(
-                                sail_common_datafusion::column_features::ColumnFeatureKey::CurrentDefault
-                                    .as_str()
-                                    .into(),
-                            )
-                            .or_insert(default);
-                    }
-                    (
-                        column.name,
-                        column.data_type,
-                        column.nullable,
-                        column.metadata,
-                    )
-                })
-                .collect(),
-            location,
-            format: options.format,
-            partition_by: options.partition_by,
-            sort_by: options.sort_by,
-            properties,
-            property_updates,
-            is_external: options.is_external,
-        })
+        )))
     }
 
     async fn publish_table_replacement(
@@ -1463,14 +1474,7 @@ impl CatalogProvider for HmsCatalogProvider {
                     );
                     match self.fetch_hms_table(&database, table).await {
                         Ok(existing) => {
-                            let current = existing.parameters.as_ref().and_then(|parameters| {
-                                sail_common_datafusion::catalog::managed::metadata_location_value(
-                                    parameters
-                                        .iter()
-                                        .map(|(key, value)| (key.as_str(), value.as_str())),
-                                )
-                                .map(ToString::to_string)
-                            });
+                            let current = managed_table::observed_metadata_location(&existing);
                             if current.as_deref() == Some(new_metadata_location.as_str()) {
                                 Ok(())
                             } else {
@@ -1871,7 +1875,7 @@ mod tests {
     fn test_build_drop_table_request_with_purge_sets_if_purge_context() {
         let request = super::build_drop_table_request(true);
 
-        assert!(!request.delete_data);
+        assert!(request.delete_data);
         let properties = request
             .environment_context
             .and_then(|context| context.properties)
@@ -1953,10 +1957,18 @@ mod tests {
     #[test]
     fn test_apply_alter_table_options_rejects_stale_iceberg_metadata_location() {
         let mut table = Table {
-            parameters: Some(HashMap::from_iter([(
-                String::from("metadata_location"),
-                String::from("s3://warehouse/items/metadata/00001-current.metadata.json"),
-            )])),
+            parameters: Some(HashMap::from([
+                ("table_type".into(), "ICEBERG".into()),
+                ("snapshot-count".into(), "2".into()),
+                (
+                    "metadata_location".into(),
+                    "s3://warehouse/items/metadata/00001-current.metadata.json".into(),
+                ),
+                (
+                    "metadata-location".into(),
+                    "s3://warehouse/items/metadata/00000-stale.metadata.json".into(),
+                ),
+            ])),
             ..Default::default()
         };
 
@@ -1974,12 +1986,14 @@ mod tests {
                         "previous_metadata_location".to_string(),
                         "s3://warehouse/items/metadata/00000-stale.metadata.json".to_string(),
                     ),
+                    ("snapshot-count".to_string(), "1".to_string()),
                 ],
             },
         )
         .unwrap_err();
 
         assert!(matches!(error, CatalogError::Conflict(_)));
+        assert_eq!(table.parameters.as_ref().unwrap()["snapshot-count"], "2");
         assert_eq!(
             table
                 .parameters
@@ -2042,6 +2056,7 @@ mod tests {
             partition_by: vec![],
             sort_by: vec![],
             bucket_by: None,
+            cluster_by: None,
             mode: super::CreateTableMode::CreateOrReplace,
             properties: vec![],
             is_external: true,
@@ -2305,5 +2320,60 @@ mod tests {
         });
 
         assert_eq!(timeout, Duration::from_secs(12));
+    }
+
+    #[test]
+    fn test_hms_iceberg_table_resolves_metadata_location_cas_for_maintenance() {
+        let metadata_location = "s3://bucket/db/items/metadata/00001-uuid.metadata.json";
+        let mut parameters = std::collections::HashMap::new();
+        parameters.insert("table_type".to_string(), "ICEBERG".to_string());
+        parameters.insert(
+            "metadata_location".to_string(),
+            metadata_location.to_string(),
+        );
+        parameters.insert("METADATA_LOCATION".into(), "stale".into());
+        parameters.insert("metadata-location".into(), "stale".into());
+        let hms_table = sail_common_hms::hms::Table {
+            table_name: Some("items".to_string()),
+            db_name: Some("db".to_string()),
+            table_type: Some("EXTERNAL_TABLE".to_string()),
+            sd: Some(sail_common_hms::hms::StorageDescriptor {
+                location: Some("s3://bucket/db/items".to_string()),
+                ..Default::default()
+            }),
+            parameters: Some(parameters),
+            ..Default::default()
+        };
+        let database = sail_catalog::provider::Namespace::try_from(vec!["db".to_string()]).unwrap();
+        let status = crate::convert::table_to_status("hms", &database, &hms_table).unwrap();
+        let resolved = sail_catalog::lakehouse::resolve_lakehouse_table_status(
+            "hms",
+            vec!["hms".into(), "db".into(), "items".into()],
+            &status,
+            sail_common_datafusion::catalog::LakehouseOperation::Maintenance,
+            &[sail_catalog::lakehouse::LakehouseCapability::IcebergImportRegistration],
+        );
+        assert_eq!(
+            resolved.execution.format,
+            sail_common_datafusion::catalog::LakehouseFormat::Iceberg
+        );
+        assert_eq!(
+            resolved.execution.commit,
+            sail_common_datafusion::catalog::CommitAuthority::IcebergMetadataLocationCas
+        );
+        assert_eq!(
+            resolved.execution.pointer,
+            sail_common_datafusion::catalog::MetadataPointerAuthority::CatalogPropertyCas
+        );
+        assert_eq!(
+            sail_common_datafusion::catalog::managed::metadata_location_value(
+                resolved
+                    .status
+                    .display_properties
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+            ),
+            Some(metadata_location)
+        );
     }
 }

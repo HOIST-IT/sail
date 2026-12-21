@@ -100,6 +100,8 @@ message ExtendedPhysicalPlanNode {
     StagedFileWriteCommitExecNode staged_file_write_commit = 83;
     StagedFileWriteExecNode staged_file_write = 84;
     AvroSinkExecNode avro_sink = 85;
+    IcebergStatisticsExecNode iceberg_statistics = 86;
+    IcebergTableStatsExecNode iceberg_table_stats = 87;
   }
 }
 
@@ -161,7 +163,38 @@ message ExtendedPhysicalExprNode {
     IcebergPartitionTransformExprNode iceberg_partition_transform = 5;
     SchemaEvolutionDefaultExprNode schema_evolution_default = 6;
     Float16LiteralExprNode float16_literal = 7;
+    HilbertKeyExprNode hilbert_key = 8;
+    ScalarUdfMetadataExprNode scalar_udf_metadata = 9;
+    ZOrderKeyExprNode zorder_key = 10;
+    IcebergZOrderExprNode iceberg_zorder = 11;
   }
+}
+
+message ScalarUdfMetadataExprNode {
+  map<string, string> metadata = 1;
+}
+
+message HilbertKeyExprNode {
+  repeated HilbertColumnPath column_paths = 1;
+}
+
+message HilbertColumnPath {
+  repeated string segments = 1;
+  repeated string string_boundaries = 2;
+}
+
+message ZOrderKeyExprNode {
+  repeated ZOrderColumnPath column_paths = 1;
+}
+
+message ZOrderColumnPath {
+  repeated string segments = 1;
+  repeated string string_boundaries = 2;
+  optional uint64 min_bound = 3;
+  optional uint64 max_bound = 4;
+  // Signed upper halves for unscaled decimal bounds, zero for u64 coordinates.
+  sint64 min_bound_high = 5;
+  sint64 max_bound_high = 6;
 }
 
 message Float16LiteralExprNode {
@@ -172,6 +205,11 @@ message Float16LiteralExprNode {
 
 message SchemaEvolutionDefaultExprNode {
   bytes field = 1;
+}
+
+message IcebergZOrderExprNode {
+  uint32 var_length = 1;
+  uint32 max_output_size = 2;
 }
 
 message IcebergPartitionTransformExprNode {
@@ -231,7 +269,9 @@ message HigherOrderUdf {
   }
 }
 
-message CoalesceLazyUdf {}
+message CoalesceLazyUdf {
+  map<string, string> return_metadata = 1;
+}
 
 message SparkMapZipWithUdf {
   bool ansi_mode = 1;
@@ -369,6 +409,8 @@ message ExtendedAggregateUdf {
     ArrayAggUdaf array_agg = 6;
     FirstValueUdaf first_value = 7;
     LastValueUdaf last_value = 8;
+    CountMinSketchUdaf count_min_sketch = 9;
+    HllSketchAggUdaf hll_sketch_agg = 10;
   }
 }
 
@@ -386,6 +428,16 @@ message FirstValueUdaf {
 
 message LastValueUdaf {
   bool is_input_pre_ordered = 1;
+}
+
+message CountMinSketchUdaf {
+  optional double eps = 1;
+  optional double confidence = 2;
+  optional int32 seed = 3;
+}
+
+message HllSketchAggUdaf {
+  optional uint32 lg_config_k = 1;
 }
 
 message StandardUdf {}
@@ -427,6 +479,8 @@ message XpathTypedUdf {
 
 message SparkToJsonUdf {
   string session_timezone = 1;
+  // Applies to `SparkToJson` only (`None` for `VariantToJson`; defaults to true when unset).
+  optional bool ignore_null_fields = 2;
 }
 
 message SparkToXmlUdf {
@@ -459,6 +513,7 @@ message SparkFloatToDecimalUdf {
 
 message SparkDateFormatUdf {
   string session_timezone = 1;
+  bool nullable = 2;
 }
 
 message SparkMapFromArraysUdf {
@@ -856,6 +911,15 @@ message CsvExecNode {
   bytes options = 2;
 }
 
+message PartitionedFileValidator {
+  optional string e_tag = 1;
+  optional string version = 2;
+}
+
+message FileGroupValidators {
+  repeated PartitionedFileValidator files = 1;
+}
+
 message ParquetExecNode {
   bytes base_config = 1;
   bytes options = 2;
@@ -864,6 +928,8 @@ message ParquetExecNode {
   StructFieldMatching struct_field_matching = 5;
   SchemaEvolutionCastMode cast_mode = 6;
   repeated bytes virtual_columns = 7;
+  repeated FileGroupValidators file_validators = 8;
+  bool immutable_files = 9;
 }
 
 message ArrowExecNode {
@@ -972,6 +1038,9 @@ message DeltaCommitContext {
   repeated string identity_columns_to_track = 2;
   optional uint64 identity_writer_partitions = 3;
   optional string transaction_json = 4;
+  bool reads_target_table = 5;
+  optional string domain_metadata_actions_json = 6;
+  bool rearrange_only = 7;
 }
 
 message DeltaWriteContext {
@@ -995,7 +1064,6 @@ message DeltaWriterExecNode {
   PhysicalSinkMode sink_mode = 7;
   map<string, string> metadata_configuration = 8;
   DeltaWriteContext write_context = 9;
-  string lakehouse_table_json = 10;
 }
 
 enum CommandOutput {
@@ -1004,6 +1072,15 @@ enum CommandOutput {
   COMMAND_OUTPUT_COUNT = 2;
   COMMAND_OUTPUT_AFFECTED_ROWS = 3;
   COMMAND_OUTPUT_MERGE_ROWS = 4;
+}
+
+message DeltaStagedCreate {
+  repeated string catalog_table = 1;
+  string location = 2;
+  string staging_table_id = 3;
+  optional string comment = 4;
+  bool ignore_if_exists = 5;
+  optional string staging_context = 6;
 }
 
 message DeltaCommitExecNode {
@@ -1017,6 +1094,7 @@ message DeltaCommitExecNode {
   DeltaCommitContext commit_context = 8;
   string lakehouse_table_json = 9;
   CommandOutput output = 10;
+  optional DeltaStagedCreate staged_create = 11;
 }
 
 message DeltaScanByAddsExecNode {
@@ -1030,10 +1108,12 @@ message DeltaScanByAddsExecNode {
   optional bytes pushdown_filter = 8;
   int64 version = 9;
   optional bytes statistics = 10;
-  string lakehouse_table_json = 11;
-  string catalog_managed_commits_json = 12;
-  repeated PhysicalProjectionExpr input_file_projection = 13;
-  bool preserve_file_groups = 14;
+  // The catalog commits that the snapshot of the plan was loaded with, for a catalog-managed
+  // table. The scan loads the table with them.
+  string catalog_managed_commits_json = 11;
+  repeated PhysicalProjectionExpr input_file_projection = 12;
+  bool preserve_file_groups = 13;
+  string table_id = 14;
   // TODO: Consider snapshot hints (partition columns, kernel schema) to avoid worker log reads.
 }
 
@@ -1180,7 +1260,6 @@ message CatalogFileCommit {
   repeated CatalogWriteOption table_options = 8;
   bool is_existing_table = 9;
   optional string path_glob_filter = 10;
-  reserved 11 to 13;
 }
 
 message StreamCollectorExecNode {
@@ -1390,6 +1469,8 @@ message IcebergCommitExecNode {
   // Whether the target branch may be auto-created if missing (e.g. spark.wap.branch).
   bool create_branch_if_missing = 14;
   optional IcebergOverwriteFilter overwrite_filter = 15;
+  repeated string referenced_data_file_paths = 16;
+  optional string row_level_conflict_json = 17;
   // Fields this fork adds start at 1000, so a field upstream adds later cannot take their numbers.
   // The snapshot the caller of the write requires the commit target to be at.
   optional int64 caller_expected_snapshot_id = 1000;
@@ -1401,8 +1482,7 @@ message IcebergCommitExecNode {
 }
 
 message IcebergOverwriteFilter {
-  bytes predicate = 1;
-  bytes probe_schema = 2;
+  string predicate_json = 1;
 }
 
 message IcebergRewriteDataFilesOutput {
@@ -1443,6 +1523,10 @@ message IcebergMetadataScanExecNode {
   bytes input = 1;
 }
 
+message IcebergStatisticsExecNode {
+  bytes input = 1;
+}
+
 message IcebergDeleteApplyExecNode {
   bytes input = 1;
   string data_file_path = 2;
@@ -1451,6 +1535,8 @@ message IcebergDeleteApplyExecNode {
   string table_url = 5;
   string iceberg_schema_json = 6;
   repeated PhysicalProjectionExpr input_file_projection = 7;
+  string include_positional_deletes_json = 8;
+  string include_equality_deletes_json = 9;
 }
 
 message IcebergRowLineage {
@@ -1485,6 +1571,10 @@ message DeltaLogReplayHashInputs {
 }
 
 message DeltaLogReplayExecNode {
+  message ColumnPath {
+    repeated string segments = 1;
+  }
+
   string table_url = 1;
   int64 version = 2;
   repeated string checkpoint_files = 3;
@@ -1494,6 +1584,7 @@ message DeltaLogReplayExecNode {
     DeltaLogReplayHashInputs hash_inputs = 6;
     bytes hash_commits_input = 7;
   }
+  repeated ColumnPath legacy_int96_stats_paths = 8;
 }
 
 enum DeletionVectorRowOperationMode {
@@ -1513,6 +1604,7 @@ message DeletionVectorRowsWriterExecNode {
   bytes adds_input = 7;
   optional string partition_value_columns_json = 8;
   DeletionVectorRowOperationMode operation_mode = 9;
+  uint32 random_prefix_length = 10;
 }
 
 message PythonDataSourceInputPartition {
@@ -1573,12 +1665,20 @@ message IcebergProcedureExecNode {
   // JSON-encoded table state for a worker-side metadata read. Empty for coordinator commits,
   // which reacquire the table immediately before execution.
   string planned_table = 2;
-  // Worker-side writer action stream for rewrite_data_files. Empty for leaf procedures.
+  // Worker-side input stream (e.g. rewrite_data_files, compute_table_stats, file_list_view).
   bytes input = 3;
   // JSON-encoded RewriteDataFilesPlan. Empty for other procedures.
   string rewrite_data_files = 4;
   // JSON-encoded Iceberg Predicate for procedure filtering. Empty when omitted.
   string predicate = 5;
+  // JSON-encoded TableStatsPlan for compute_table_stats. Empty for other procedures.
+  string table_stats = 6;
+}
+
+message IcebergTableStatsExecNode {
+  bytes input = 1;
+  // JSON-encoded Vec<TableStatsColumnSpec>.
+  string columns = 2;
 }
 
 message BarrierExecNode {
@@ -1602,6 +1702,7 @@ message IcebergRewriteExecNode {
   bytes input = 1;
   // Group partition indices assigned to each sequential worker task.
   repeated IcebergRewriteGroupAssignment assignments = 2;
+  bool partial_progress = 3;
 }
 
 message IcebergRewriteGroupAssignment {

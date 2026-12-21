@@ -11,8 +11,10 @@ use futures::TryStreamExt;
 use log::{debug, error, info, warn};
 use sail_celeborn::lifecycle::{LifecycleManagerActor, LocalLifecycleManager};
 use sail_common::actor::{ActorAction, ActorContext, ActorHandle};
+use sail_common_datafusion::catalog::TableAccessCleanup;
 use sail_common_datafusion::error::CommonErrorCause;
 use sail_data_source::listing::commit::AbortedWriteCleanup;
+use sail_object_store::{StorageRoutes, VendedObjectStores};
 use sail_physical_plan::range_split::range_split_from_batches;
 use sail_python_udf::error::PyErrExtractor;
 use tokio::sync::oneshot;
@@ -32,6 +34,15 @@ use crate::stream::error::TaskStreamError;
 use crate::stream::reader::TaskStreamSource;
 use crate::task::scheduling::{TaskAssignment, TaskAssignmentGetter, TaskStreamAssignment};
 use crate::task_runner::{TaskBatchContext, TaskRunnerMessage};
+use crate::worker::WorkerTaskBatch;
+
+pub(super) struct TaskStatusUpdate {
+    pub(super) key: TaskKey,
+    pub(super) status: TaskStatus,
+    pub(super) message: Option<String>,
+    pub(super) cause: Option<CommonErrorCause>,
+    pub(super) sequence: Option<u64>,
+}
 
 impl DriverActor {
     pub(super) fn handle_celeborn_get_lifecycle_manager(
@@ -113,6 +124,17 @@ impl DriverActor {
     ) -> ActorAction {
         self.worker_pool
             .update_worker_known_peers(worker_id, peer_worker_ids);
+        ActorAction::Continue
+    }
+
+    pub(super) fn handle_worker_known_storage_routes(
+        &mut self,
+        _ctx: &mut ActorContext<Self>,
+        worker_id: WorkerId,
+        version: u64,
+    ) -> ActorAction {
+        self.worker_pool
+            .update_worker_known_storage_routes(worker_id, version);
         ActorAction::Continue
     }
 
@@ -233,9 +255,19 @@ impl DriverActor {
         ctx: &mut ActorContext<Self>,
         plan: Arc<dyn ExecutionPlan>,
         context: Arc<TaskContext>,
+        access_cleanups: Vec<TableAccessCleanup>,
         result: oneshot::Sender<ExecutionResult<SendableRecordBatchStream>>,
     ) -> ActorAction {
-        let out = self.job_scheduler.accept_job(ctx, plan, context);
+        if self.vended_object_stores.get().is_none()
+            && let Some(stores) = context
+                .session_config()
+                .get_extension::<VendedObjectStores>()
+        {
+            let _ = self.vended_object_stores.set(stores);
+        }
+        let out = self
+            .job_scheduler
+            .accept_job(ctx, plan, context, access_cleanups);
         if let Ok((job_id, _)) = &out {
             self.refresh_job(ctx, *job_id);
             self.run_tasks(ctx);
@@ -260,12 +292,15 @@ impl DriverActor {
     pub(super) fn handle_update_task(
         &mut self,
         ctx: &mut ActorContext<Self>,
-        key: TaskKey,
-        status: TaskStatus,
-        message: Option<String>,
-        cause: Option<CommonErrorCause>,
-        sequence: Option<u64>,
+        update: TaskStatusUpdate,
     ) -> ActorAction {
+        let TaskStatusUpdate {
+            key,
+            status,
+            message,
+            cause,
+            sequence,
+        } = update;
         if let Some(sequence) = sequence {
             if self
                 .task_sequences
@@ -758,6 +793,13 @@ impl DriverActor {
             }
         }
         let mut definitions = std::collections::HashMap::new();
+        // Only snapshot and transmit storage routes when at least one worker is behind the
+        // session's current route version.
+        let routes_version = self
+            .vended_object_stores
+            .get()
+            .map_or(0, |stores| stores.routes_version());
+        let mut storage_routes_snapshot: Option<Arc<StorageRoutes>> = None;
         for ((job_id, _, stage, worker_id), keys) in batches {
             let Some(first) = keys.first() else { continue };
             let definition = definitions.entry((job_id, stage)).or_insert_with(|| {
@@ -805,14 +847,32 @@ impl DriverActor {
                 })
                 .collect::<Vec<_>>();
             if let Some(worker_id) = worker_id {
+                let storage_routes = if routes_version > 0
+                    && self
+                        .worker_pool
+                        .needs_storage_routes(worker_id, routes_version)
+                {
+                    if storage_routes_snapshot.is_none() {
+                        storage_routes_snapshot = self
+                            .vended_object_stores
+                            .get()
+                            .and_then(|stores| stores.routes());
+                    }
+                    storage_routes_snapshot.clone()
+                } else {
+                    None
+                };
                 self.worker_pool.run_task_batch(
                     ctx,
                     worker_id,
-                    job_id,
-                    stage,
-                    tasks,
-                    definition,
-                    session.clone(),
+                    WorkerTaskBatch {
+                        job_id,
+                        stage,
+                        tasks,
+                        definition,
+                        session: session.clone(),
+                        storage_routes,
+                    },
                 );
             } else {
                 let context = context.clone();
@@ -1318,7 +1378,7 @@ mod tests {
         let (job_id, _output) =
             actor
                 .job_scheduler
-                .accept_job(&mut ctx, plan, session.task_ctx())?;
+                .accept_job(&mut ctx, plan, session.task_ctx(), Vec::new())?;
         actor.refresh_job(&mut ctx, job_id);
         assert!(
             actor
@@ -1379,16 +1439,18 @@ mod tests {
             let _staged_late = stage_object().await?;
             let _ = actor.handle_update_task(
                 &mut ctx,
-                TaskKey {
-                    job_id,
-                    stage: 0,
-                    partition: 0,
-                    attempt: 0,
+                super::TaskStatusUpdate {
+                    key: TaskKey {
+                        job_id,
+                        stage: 0,
+                        partition: 0,
+                        attempt: 0,
+                    },
+                    status,
+                    message: None,
+                    cause: None,
+                    sequence: Some(seq),
                 },
-                status,
-                None,
-                None,
-                Some(seq),
             );
             wait_until_only_keep().await?;
         }
@@ -1626,7 +1688,7 @@ mod tests {
         let (job_id, _output) =
             actor
                 .job_scheduler
-                .accept_job(&mut ctx, plan, session.task_ctx())?;
+                .accept_job(&mut ctx, plan, session.task_ctx(), Vec::new())?;
         actor.refresh_job(&mut ctx, job_id);
 
         let stage_object = |suffix: &str| {
@@ -1692,16 +1754,18 @@ mod tests {
             let non_writer_stage = if i % 2 == 0 { 0 } else { 2 };
             let _ = actor.handle_update_task(
                 &mut ctx,
-                TaskKey {
-                    job_id,
-                    stage: non_writer_stage,
-                    partition: 0,
-                    attempt: 0,
+                super::TaskStatusUpdate {
+                    key: TaskKey {
+                        job_id,
+                        stage: non_writer_stage,
+                        partition: 0,
+                        attempt: 0,
+                    },
+                    status: statuses[i % statuses.len()],
+                    message: None,
+                    cause: None,
+                    sequence: None,
                 },
-                statuses[i % statuses.len()],
-                None,
-                None,
-                None,
             );
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1715,16 +1779,18 @@ mod tests {
         for i in 0..50usize {
             let _ = actor.handle_update_task(
                 &mut ctx,
-                TaskKey {
-                    job_id,
-                    stage: writer_stage,
-                    partition: i % 2,
-                    attempt: 0,
+                super::TaskStatusUpdate {
+                    key: TaskKey {
+                        job_id,
+                        stage: writer_stage,
+                        partition: i % 2,
+                        attempt: 0,
+                    },
+                    status: statuses[i % statuses.len()],
+                    message: None,
+                    cause: None,
+                    sequence: None,
                 },
-                statuses[i % statuses.len()],
-                None,
-                None,
-                None,
             );
         }
         store.wait_for_list_waiting(1).await?;
@@ -1734,16 +1800,18 @@ mod tests {
         for i in 0..50usize {
             let _ = actor.handle_update_task(
                 &mut ctx,
-                TaskKey {
-                    job_id,
-                    stage: writer_stage,
-                    partition: i % 2,
-                    attempt: 0,
+                super::TaskStatusUpdate {
+                    key: TaskKey {
+                        job_id,
+                        stage: writer_stage,
+                        partition: i % 2,
+                        attempt: 0,
+                    },
+                    status: statuses[i % statuses.len()],
+                    message: None,
+                    cause: None,
+                    sequence: None,
                 },
-                statuses[i % statuses.len()],
-                None,
-                None,
-                None,
             );
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
