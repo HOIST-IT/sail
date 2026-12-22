@@ -43,6 +43,7 @@ use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::logical_rewriter::LogicalRewriter;
 use sail_common_datafusion::rename::physical_plan::rename_projected_physical_plan;
 use sail_common_datafusion::scan::with_parquet_options;
+use sail_common_datafusion::session::job::{AccessCleanupExec, AccessCleanupNode};
 use sail_common_datafusion::session::shared_cte::SharedCteConfig;
 use sail_common_datafusion::streaming::event::schema::{
     to_flow_event_field_names, to_flow_event_projection,
@@ -768,7 +769,10 @@ impl ExtensionPlanner for ExtensionPhysicalPlanner {
             Arc::new(StreamCollectorExec::try_new(input.clone())?)
         } else if let Some(node) = node.as_any().downcast_ref::<CatalogCommandNode>() {
             let schema = node.schema().inner().clone();
-            Arc::new(CatalogCommandExec::new(node.command().clone(), schema))
+            Arc::new(
+                CatalogCommandExec::new(node.command().clone(), schema)
+                    .with_reservation(node.reservation().cloned()),
+            )
         } else if let Some(node) = node.as_any().downcast_ref::<LakeProcedureNode>() {
             let [input] = physical_inputs else {
                 return internal_err!("LakeProcedure requires exactly one physical input");
@@ -781,8 +785,17 @@ impl ExtensionPlanner for ExtensionPhysicalPlanner {
                 node.call().clone(),
                 input.clone(),
                 node.root_placement(),
-            )?;
+            )?
+            .with_reservation(node.reservation().cloned());
             Arc::new(procedure)
+        } else if let Some(node) = node.as_any().downcast_ref::<AccessCleanupNode>() {
+            let [input] = physical_inputs else {
+                return internal_err!("AccessCleanupExec requires exactly one physical input");
+            };
+            Arc::new(AccessCleanupExec::new(
+                Arc::clone(input),
+                node.cleanups().to_vec(),
+            ))
         } else if let Some(node) = node.as_any().downcast_ref::<BarrierNode>() {
             let (plan, preconditions) = physical_inputs.split_last().ok_or_else(|| {
                 datafusion_common::DataFusionError::Internal(format!(

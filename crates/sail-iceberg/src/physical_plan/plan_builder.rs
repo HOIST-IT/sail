@@ -35,6 +35,8 @@ pub struct IcebergPlanBuilder<'a> {
     sort_order: Option<Vec<PhysicalSortExpr>>,
     commit_target: SnapshotCommitTarget,
     expected_snapshot_id: Option<Option<i64>>,
+    caller_expected_snapshot_id: Option<i64>,
+    publish_empty_snapshot: bool,
     table_replacement: Option<crate::operations::replacement::IcebergTableReplacement>,
     removed_data_file_paths: Vec<String>,
     dynamic_partition_overwrite: bool,
@@ -60,6 +62,8 @@ impl<'a> IcebergPlanBuilder<'a> {
             sort_order,
             commit_target: SnapshotCommitTarget::default(),
             expected_snapshot_id: None,
+            caller_expected_snapshot_id: None,
+            publish_empty_snapshot: false,
             table_replacement: None,
             removed_data_file_paths: Vec::new(),
             dynamic_partition_overwrite: false,
@@ -89,6 +93,19 @@ impl<'a> IcebergPlanBuilder<'a> {
 
     pub fn with_expected_snapshot_id(mut self, expected_snapshot_id: Option<Option<i64>>) -> Self {
         self.expected_snapshot_id = expected_snapshot_id;
+        self
+    }
+
+    /// The snapshot the caller requires the commit target to be at, checked again at commit.
+    pub fn with_caller_expected_snapshot_id(mut self, snapshot_id: Option<i64>) -> Self {
+        self.caller_expected_snapshot_id = snapshot_id;
+        self
+    }
+
+    /// Whether a commit that changes no data publishes an empty snapshot: with an expected
+    /// snapshot instead of failing, without one only instead of being skipped.
+    pub fn with_publish_empty_snapshot(mut self, enabled: bool) -> Self {
+        self.publish_empty_snapshot = enabled;
         self
     }
 
@@ -266,6 +283,8 @@ impl<'a> IcebergPlanBuilder<'a> {
             .with_commit_target(self.commit_target.clone())
             .with_table_replacement(self.table_replacement.clone())
             .with_expected_snapshot_id(self.expected_snapshot_id)
+            .with_caller_expected_snapshot_id(self.caller_expected_snapshot_id)
+            .with_publish_empty_snapshot(self.publish_empty_snapshot)
             .with_removed_data_file_paths(self.removed_data_file_paths.clone())
             .with_dynamic_partition_overwrite(self.dynamic_partition_overwrite)
             .with_overwrite_filter(self.overwrite_filter.clone()),

@@ -11,6 +11,7 @@ use datafusion::physical_plan::ExecutionPlan;
 use sail_celeborn::lifecycle::LifecycleManagerActor;
 use sail_common::actor::ActorHandle;
 use sail_common::telemetry::{SpanAssociation, SpanAttribute};
+use sail_common_datafusion::catalog::TableAccessCleanup;
 use sail_common_datafusion::error::CommonErrorCause;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
@@ -39,6 +40,10 @@ pub enum DriverMessage {
         worker_id: WorkerId,
         peer_worker_ids: Vec<WorkerId>,
     },
+    WorkerKnownStorageRoutes {
+        worker_id: WorkerId,
+        version: u64,
+    },
     ProbePendingWorker {
         worker_id: WorkerId,
     },
@@ -57,9 +62,13 @@ pub enum DriverMessage {
         worker_id: WorkerId,
         instant: Instant,
     },
+    /// Ends the hold on worker placement for the initial workers when they
+    /// have not all registered or failed in time.
+    ReleaseInitialPlacementHold,
     ExecuteJob {
         plan: Arc<dyn ExecutionPlan>,
         context: Arc<TaskContext>,
+        access_cleanups: Vec<TableAccessCleanup>,
         result: oneshot::Sender<ExecutionResult<SendableRecordBatchStream>>,
     },
     CleanUpJob {
@@ -152,11 +161,13 @@ impl SpanAssociation for DriverMessage {
             DriverMessage::RegisterWorker { .. } => "RegisterWorker",
             DriverMessage::WorkerHeartbeat { .. } => "WorkerHeartbeat",
             DriverMessage::WorkerKnownPeers { .. } => "WorkerKnownPeers",
+            DriverMessage::WorkerKnownStorageRoutes { .. } => "WorkerKnownStorageRoutes",
             DriverMessage::ProbePendingWorker { .. } => "ProbePendingWorker",
             DriverMessage::WorkerFailedToStart { .. } => "WorkerFailedToStart",
             DriverMessage::RetryWorkerDemand { .. } => "RetryWorkerDemand",
             DriverMessage::ProbeIdleWorker { .. } => "ProbeIdleWorker",
             DriverMessage::ProbeLostWorker { .. } => "ProbeLostWorker",
+            DriverMessage::ReleaseInitialPlacementHold => "ReleaseInitialPlacementHold",
             DriverMessage::ExecuteJob { .. } => "ExecuteJob",
             DriverMessage::CleanUpJob { .. } => "CleanUpJob",
             DriverMessage::UpdateTask { .. } => "UpdateTask",
@@ -189,6 +200,10 @@ impl SpanAssociation for DriverMessage {
                 worker_id,
                 peer_worker_ids: _,
             }
+            | DriverMessage::WorkerKnownStorageRoutes {
+                worker_id,
+                version: _,
+            }
             | DriverMessage::ProbePendingWorker { worker_id }
             | DriverMessage::WorkerFailedToStart {
                 worker_id,
@@ -207,9 +222,11 @@ impl SpanAssociation for DriverMessage {
             DriverMessage::RetryWorkerDemand { request } => {
                 p.push((SpanAttribute::RETRY_ATTEMPT, request.attempt.to_string()));
             }
+            DriverMessage::ReleaseInitialPlacementHold => {}
             DriverMessage::ExecuteJob {
                 plan: _,
                 context: _,
+                access_cleanups: _,
                 result: _,
             } => {}
             DriverMessage::CleanUpJob { job_id, .. } => {

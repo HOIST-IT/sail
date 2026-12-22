@@ -8,6 +8,7 @@ data:
   deleted-records: '0'
   operation: overwrite
   replace-partitions: 'true'
+  sail.commit-id: <commit-id>
   total-data-files: '3'
   total-delete-files: '0'
   total-equality-deletes: '0'
@@ -77,6 +78,7 @@ data:
       added-data-files: '1'
       added-records: '2'
       operation: append
+      sail.commit-id: <commit-id>
       spark.insert.num-inserted-rows: '2'
       total-data-files: '1'
       total-delete-files: '0'
@@ -93,6 +95,7 @@ data:
       added-data-files: '1'
       added-records: '2'
       operation: append
+      sail.commit-id: <commit-id>
       spark.insert.num-inserted-rows: '2'
       total-data-files: '2'
       total-delete-files: '0'
@@ -112,6 +115,7 @@ data:
       deleted-records: '2'
       operation: overwrite
       replace-partitions: 'true'
+      sail.commit-id: <commit-id>
       total-data-files: '2'
       total-delete-files: '0'
       total-equality-deletes: '0'
@@ -126,12 +130,12 @@ data:
 name: "test_dynamic_overwrite_replaces_only_touched_partitions_and_empty_input_is_a_noop.1"
 data:
   manifests:
-  - added-files-count: 0
-    added-rows-count: 0
+  - added-files-count: 1
+    added-rows-count: 2
     added-snapshot-id: <snapshot-id>
     content: data
-    deleted-files-count: 1
-    deleted-rows-count: 2
+    deleted-files-count: 0
+    deleted-rows-count: 0
     existing-files-count: 0
     existing-rows-count: 0
     key-metadata: null
@@ -168,12 +172,12 @@ data:
       upper-bound: !!binary |
         Qg==
     sequence-number: 2
-  - added-files-count: 1
-    added-rows-count: 2
+  - added-files-count: 0
+    added-rows-count: 0
     added-snapshot-id: <snapshot-id>
     content: data
-    deleted-files-count: 0
-    deleted-rows-count: 0
+    deleted-files-count: 1
+    deleted-rows-count: 2
     existing-files-count: 0
     existing-rows-count: 0
     key-metadata: null
@@ -198,6 +202,7 @@ data:
   deleted-records: '2'
   operation: overwrite
   replace-partitions: 'true'
+  sail.commit-id: <commit-id>
   total-data-files: '2'
   total-delete-files: '0'
   total-equality-deletes: '0'
@@ -288,6 +293,7 @@ data:
       added-data-files: '1'
       added-records: '2'
       operation: append
+      sail.commit-id: <commit-id>
       spark.insert.num-inserted-rows: '2'
       total-data-files: '1'
       total-delete-files: '0'
@@ -304,6 +310,7 @@ data:
       added-data-files: '1'
       added-records: '2'
       operation: append
+      sail.commit-id: <commit-id>
       spark.insert.num-inserted-rows: '2'
       total-data-files: '2'
       total-delete-files: '0'
@@ -322,6 +329,7 @@ data:
       deleted-data-files: '1'
       deleted-records: '2'
       operation: overwrite
+      sail.commit-id: <commit-id>
       total-data-files: '2'
       total-delete-files: '0'
       total-equality-deletes: '0'
@@ -336,12 +344,12 @@ data:
 name: "test_predicate_overwrite_rewrites_only_candidate_manifests.1"
 data:
   manifests:
-  - added-files-count: 0
-    added-rows-count: 0
+  - added-files-count: 1
+    added-rows-count: 2
     added-snapshot-id: <snapshot-id>
     content: data
-    deleted-files-count: 1
-    deleted-rows-count: 2
+    deleted-files-count: 0
+    deleted-rows-count: 0
     existing-files-count: 0
     existing-rows-count: 0
     key-metadata: null
@@ -378,12 +386,12 @@ data:
       upper-bound: !!binary |
         Qg==
     sequence-number: 2
-  - added-files-count: 1
-    added-rows-count: 2
+  - added-files-count: 0
+    added-rows-count: 0
     added-snapshot-id: <snapshot-id>
     content: data
-    deleted-files-count: 0
-    deleted-rows-count: 0
+    deleted-files-count: 1
+    deleted-rows-count: 2
     existing-files-count: 0
     existing-rows-count: 0
     key-metadata: null
@@ -407,6 +415,7 @@ data:
   deleted-data-files: '1'
   deleted-records: '2'
   operation: overwrite
+  sail.commit-id: <commit-id>
   total-data-files: '2'
   total-delete-files: '0'
   total-equality-deletes: '0'
@@ -441,6 +450,7 @@ data:
   deleted-data-files: '1'
   deleted-records: '2'
   operation: delete
+  sail.commit-id: <commit-id>
   total-data-files: '1'
   total-delete-files: '0'
   total-equality-deletes: '0'

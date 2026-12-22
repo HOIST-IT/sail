@@ -2,13 +2,12 @@
 
 use std::sync::Arc;
 
-use datafusion_common::arrow::datatypes::{Field, FieldRef, Schema};
+use datafusion_common::arrow::datatypes::{Field, FieldRef, Fields, Schema};
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion_common::{DFSchemaRef, HashMap, HashSet, ParamValues, ScalarValue, TableReference};
 use datafusion_expr::{Expr, LogicalPlan, TableSource};
-use sail_catalog::lakehouse::LakehouseResolvedTable;
+use sail_catalog::lakehouse::{LakehouseResolvedTable, catalog_table_id};
 use sail_common::spec;
-use sail_common_datafusion::catalog::delta::unity_table_id_value;
 use sail_common_datafusion::catalog::lakehouse::CatalogTableIdentity;
 use sail_common_datafusion::catalog::{TableKind, TableStatus};
 use sail_common_datafusion::datasource::LakeSnapshotPins;
@@ -88,12 +87,13 @@ impl std::fmt::Debug for SharedTableSource {
     }
 }
 
-struct RecordedViewRead {
+pub(super) struct RecordedViewRead {
     /// Holds the `TableSource` alive until `store_view_plan` completes so its address cannot be
     /// reused by a later allocation while view reads are being matched.
     _source: Arc<dyn TableSource>,
-    origin: Arc<TableOrigin>,
-    group_id: Option<usize>,
+    pub origin: Arc<TableOrigin>,
+    pub group_id: Option<usize>,
+    pub metadata: Fields,
 }
 
 impl std::fmt::Debug for RecordedViewRead {
@@ -141,6 +141,7 @@ impl ViewDefinitionReads {
         source: &Arc<dyn TableSource>,
         origin: Arc<TableOrigin>,
         group_id: Option<usize>,
+        metadata: Fields,
     ) {
         let key = arc_id(source);
         match self.origins.get_mut(&key) {
@@ -198,6 +199,7 @@ impl ViewDefinitionReads {
                     key,
                     RecordedViewRead {
                         _source: Arc::clone(source),
+                        metadata,
                         origin,
                         group_id,
                     },
@@ -206,11 +208,8 @@ impl ViewDefinitionReads {
         }
     }
 
-    pub fn get(&self, source: &Arc<dyn TableSource>) -> Option<(&Arc<TableOrigin>, Option<usize>)> {
-        let key = arc_id(source);
-        self.origins
-            .get(&key)
-            .map(|entry| (&entry.origin, entry.group_id))
+    pub fn get(&self, source: &Arc<dyn TableSource>) -> Option<&RecordedViewRead> {
+        self.origins.get(&arc_id(source))
     }
 }
 
@@ -225,6 +224,17 @@ struct SharedCatalogTableKey {
     table_identity: CatalogTableIdentity,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum FieldVisibility {
+    Visible,
+    /// An internal binding or a USING join key, available to qualified references.
+    Hidden,
+    /// Scan metadata can be referenced by name, but never expanded by a star.
+    Metadata {
+        through_projection: bool,
+    },
+}
+
 /// The field information for fields in the logical plan.
 #[derive(Debug, Clone)]
 pub(super) struct FieldInfo {
@@ -234,11 +244,7 @@ pub(super) struct FieldInfo {
     origin: usize,
     /// The user-facing name of the field.
     name: String,
-    /// Whether this is a hidden field that should be excluded from the
-    /// final logical plan.
-    /// A hidden field is helpful for filtering or sorting plans using columns
-    /// of its child plans (e.g. a key column of the left/right plans in an outer join).
-    hidden: bool,
+    visibility: FieldVisibility,
 }
 
 impl FieldInfo {
@@ -256,7 +262,20 @@ impl FieldInfo {
     }
 
     pub fn is_hidden(&self) -> bool {
-        self.hidden
+        !matches!(self.visibility, FieldVisibility::Visible)
+    }
+
+    pub fn is_metadata(&self) -> bool {
+        matches!(self.visibility, FieldVisibility::Metadata { .. })
+    }
+
+    pub fn projects_metadata(&self) -> bool {
+        matches!(
+            self.visibility,
+            FieldVisibility::Metadata {
+                through_projection: true
+            }
+        )
     }
 
     pub fn matches(&self, name: &str, plan_id: Option<i64>) -> bool {
@@ -271,6 +290,8 @@ impl FieldInfo {
 #[derive(Debug, Clone, Default)]
 pub(super) struct PlanResolverStateConfig {
     pub arrow_allow_large_var_types: bool,
+    /// Check resolved built-in scalar calls before they are lowered to DataFusion expressions.
+    pub validate_scalar_function: Option<fn(&str) -> PlanResult<()>>,
     /// Keep source columns in COUNT arguments while resolving SQL PIVOT aggregates.
     /// Implicit pivot grouping needs those references before the aggregate is rewritten.
     pub preserve_count_argument_columns: bool,
@@ -299,6 +320,10 @@ pub(super) enum AggregateState {
 pub(super) struct PlanResolverState {
     next_id: usize,
     next_lateral_id: usize,
+    pub metadata_references: Vec<spec::ObjectName>,
+    pub has_metadata_distinct: bool,
+    /// Metadata fields already referenced by a resolved child operator.
+    pub bound_metadata: HashSet<String>,
     next_origin: usize,
     /// Multipart relation names represented by opaque DataFusion qualifiers.
     relation_names: HashMap<TableReference, Vec<String>>,
@@ -372,6 +397,9 @@ impl PlanResolverState {
         Self {
             next_id: 0,
             next_lateral_id: 0,
+            metadata_references: vec![],
+            has_metadata_distinct: false,
+            bound_metadata: HashSet::new(),
             next_origin: 0,
             relation_names: HashMap::new(),
             fields: HashMap::new(),
@@ -451,7 +479,7 @@ impl PlanResolverState {
                 origin,
                 name: String::new(),
                 // Temporary bindings must not participate in wildcard expansion.
-                hidden: true,
+                visibility: FieldVisibility::Hidden,
             },
         );
         Ok(field_id)
@@ -482,7 +510,11 @@ impl PlanResolverState {
             plan_ids,
             origin,
             name,
-            hidden,
+            visibility: if hidden {
+                FieldVisibility::Hidden
+            } else {
+                FieldVisibility::Visible
+            },
         };
         self.fields.insert(field_id.clone(), info);
         field_id
@@ -512,10 +544,25 @@ impl PlanResolverState {
                 plan_ids: HashSet::new(),
                 origin: self.next_origin(),
                 name,
-                hidden: false,
+                visibility: FieldVisibility::Visible,
             };
             self.fields.insert(field_id.to_string(), info);
         }
+    }
+
+    pub fn register_metadata_field(&mut self, name: &str, through_projection: bool) -> String {
+        let id = self.next_field_id();
+        let origin = self.next_origin();
+        self.fields.insert(
+            id.clone(),
+            FieldInfo {
+                plan_ids: HashSet::new(),
+                origin,
+                name: name.to_owned(),
+                visibility: FieldVisibility::Metadata { through_projection },
+            },
+        );
+        id
     }
 
     pub fn register_field(&mut self, field: impl AsRef<Field>) -> String {
@@ -771,13 +818,9 @@ impl PlanResolverState {
         resolved: LakehouseResolvedTable,
     ) -> CatalogTableLookup {
         let (format, unity_table_id) = match &status.kind {
-            TableKind::Table {
-                format, properties, ..
-            } => (
-                Some(format.to_ascii_lowercase()),
-                unity_table_id_value(properties.iter().map(|(k, v)| (k.as_str(), v.as_str())))
-                    .map(ToString::to_string),
-            ),
+            TableKind::Table { format, .. } => {
+                (Some(format.to_ascii_lowercase()), catalog_table_id(&status))
+            }
             _ => (None, None),
         };
         let key = SharedCatalogTableKey {
@@ -827,6 +870,11 @@ impl PlanResolverState {
         let source = self.get_field_info(source)?;
         let (origin, plan_ids) = (source.origin, source.plan_ids.clone());
         Ok(self.register_field_with_origin(name, false, origin, plan_ids))
+    }
+
+    /// Returns a reference to a subquery reference plan from state by plan_id.
+    pub fn subquery_reference(&self, plan_id: i64) -> Option<&spec::QueryPlan> {
+        self.subquery_references.get(&plan_id)
     }
 
     /// Returns a subquery reference plan from state by plan_id.

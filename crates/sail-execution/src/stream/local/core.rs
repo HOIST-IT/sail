@@ -150,6 +150,10 @@ impl LocalStreamManager {
         }
     }
 
+    pub fn task_stream_creation_timeout(&self) -> Duration {
+        self.options.task_stream_creation_timeout
+    }
+
     pub fn register_task(&mut self, key: TaskKey, channels: usize) {
         self.tasks.insert(key, LocalTaskState::Pending { channels });
     }
@@ -1461,6 +1465,7 @@ mod tests {
         let huge_py = CommonErrorCause::Python(PythonErrorCause {
             summary: format!("HEAD_PY:{}:TAIL_PY", "x".repeat(512 * 1024)),
             traceback: Some(frames),
+            failure_kind: None,
         });
         manager.fail_task_if_pending(&py_key, huge_py);
 
@@ -1490,6 +1495,7 @@ mod tests {
             let CommonErrorCause::Python(PythonErrorCause {
                 summary,
                 traceback: Some(tb),
+                ..
             }) = cause
             else {
                 return Err("expected Python cause with traceback".into());
@@ -1546,6 +1552,7 @@ mod tests {
         let small = CommonErrorCause::Python(PythonErrorCause {
             summary: "ValueError: small".into(),
             traceback: Some(vec!["ValueError: small\n".into()]),
+            failure_kind: None,
         });
         let expected_small_json = serde_json::to_string(&small)?;
         manager.fail_task_if_pending(&small_key, small);

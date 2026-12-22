@@ -17,7 +17,7 @@ pub(crate) const WRITE_WAP_ENABLED: &str = "write.wap.enabled";
 pub(crate) const STAGED_WAP_ID_PROP: &str = "wap.id";
 
 /// Commit destination for an Iceberg snapshot write.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Serialize, Deserialize)]
 pub enum SnapshotCommitTarget {
     /// Advance (or create, when `create_if_missing` is true) the named branch ref
     /// (defaults to `"main"`).
@@ -334,6 +334,25 @@ pub(crate) fn planned_expected_snapshot_id(
     }
 }
 
+/// Refuse a write planned on another snapshot than the one its caller expects.
+///
+/// `planned` is the snapshot of the commit target that the write was planned on, or `None`
+/// when the target had none.
+pub(crate) fn check_caller_expected_snapshot(
+    caller_expected_snapshot_id: Option<i64>,
+    planned: Option<i64>,
+) -> datafusion_common::Result<()> {
+    match caller_expected_snapshot_id {
+        Some(expected) if planned != Some(expected) => {
+            let current = planned.map_or_else(|| "none".to_string(), |id| id.to_string());
+            datafusion_common::plan_err!(
+                "Iceberg expected snapshot {expected} does not match current snapshot {current}"
+            )
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Build the `RefSnapshotIdMatch` requirement for `expected_snapshot_id` on `commit_target`.
 pub(crate) fn expected_snapshot_requirement(
     expected_snapshot_id: Option<Option<i64>>,
@@ -600,5 +619,21 @@ mod tests {
         apply_wap_read_branch(&ctx_existing, &meta, &mut opts).expect("explicit tag");
         assert_eq!(opts.branch, None);
         assert_eq!(opts.tag.as_deref(), Some("v1"));
+    }
+
+    #[test]
+    fn caller_expected_snapshot_names_the_snapshot_the_write_was_planned_on() {
+        assert!(check_caller_expected_snapshot(None, Some(1)).is_ok());
+        assert!(check_caller_expected_snapshot(Some(1), Some(1)).is_ok());
+        for (planned, current) in [(Some(2), "2"), (None, "none")] {
+            let error = check_caller_expected_snapshot(Some(1), planned)
+                .expect_err("a write planned on another snapshot must fail");
+            assert!(
+                error.to_string().contains(&format!(
+                    "Iceberg expected snapshot 1 does not match current snapshot {current}"
+                )),
+                "{error}"
+            );
+        }
     }
 }

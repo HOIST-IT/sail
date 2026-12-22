@@ -162,6 +162,19 @@ impl<T> ActorContext<T, BoundedMailbox>
 where
     T: Actor,
 {
+    /// Create a context for an actor that is driven by hand instead of by an actor system,
+    /// as in a test that calls the message handlers of the actor directly.
+    /// The messages that the actor sends to itself through the context are not handled
+    /// but kept in the returned mailbox.
+    pub fn detached() -> (Self, DetachedMailbox<T::Message>) {
+        let (sender, receiver) = mpsc::channel(ACTOR_CHANNEL_SIZE);
+        let handle = ActorHandle {
+            sender,
+            _actor: PhantomData,
+        };
+        (Self::new(&handle), DetachedMailbox { receiver })
+    }
+
     /// Spawn a task to send a message to the actor itself.
     ///
     /// This does not await capacity in the actor's own mailbox, which could deadlock if it is
@@ -199,6 +212,22 @@ where
             tokio::time::sleep(delay).await;
             let _ = handle.send(message);
         });
+    }
+}
+
+/// The messages that an actor sent to itself through a context created by
+/// [ActorContext::detached].
+pub struct DetachedMailbox<M> {
+    receiver: mpsc::Receiver<MessageEnvelope<M>>,
+}
+
+impl<M> DetachedMailbox<M> {
+    /// Return the next message that has been sent, or [None] if there is none yet.
+    pub fn try_recv(&mut self) -> Option<M> {
+        self.receiver
+            .try_recv()
+            .ok()
+            .map(|envelope| envelope.message)
     }
 }
 

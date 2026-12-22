@@ -43,6 +43,7 @@ data:
       added-data-files: '1'
       added-records: '1'
       operation: append
+      sail.commit-id: <commit-id>
       spark.insert.num-inserted-rows: '1'
       total-data-files: '1'
       total-delete-files: '0'
@@ -114,6 +115,7 @@ data:
       added-data-files: '1'
       added-records: '1'
       operation: append
+      sail.commit-id: <commit-id>
       spark.insert.num-inserted-rows: '1'
       total-data-files: '1'
       total-delete-files: '0'
@@ -132,6 +134,7 @@ data:
       added-data-files: '1'
       added-records: '1'
       operation: append
+      sail.commit-id: <commit-id>
       spark.insert.num-inserted-rows: '1'
       total-data-files: '2'
       total-delete-files: '0'
@@ -159,10 +162,10 @@ data:
     key-metadata: null
     manifest-length: <bytes>
     manifest-path: file://<root>/metadata/manifest-<uuid>.avro
-    min-sequence-number: 1
+    min-sequence-number: 2
     partition-spec-id: 0
     partitions: []
-    sequence-number: 1
+    sequence-number: 2
   - added-files-count: 1
     added-rows-count: 1
     added-snapshot-id: <snapshot-id>
@@ -175,10 +178,10 @@ data:
     key-metadata: null
     manifest-length: <bytes>
     manifest-path: file://<root>/metadata/manifest-<uuid>.avro
-    min-sequence-number: 2
+    min-sequence-number: 1
     partition-spec-id: 0
     partitions: []
-    sequence-number: 2
+    sequence-number: 1
 ---
 name: "test_write_and_read_a_variant_column"
 data:
@@ -230,6 +233,7 @@ data:
       added-data-files: '1'
       added-records: '1'
       operation: append
+      sail.commit-id: <commit-id>
       spark.insert.num-inserted-rows: '1'
       total-data-files: '1'
       total-delete-files: '0'

@@ -32,9 +32,11 @@ pub(crate) const ADDED_DVS: &str = "added-dvs";
 pub(crate) const REMOVED_DVS: &str = "removed-dvs";
 pub(crate) const REMOVED_FILES_SIZE: &str = "removed-files-size";
 pub(crate) const TOTAL_FILES_SIZE: &str = "total-files-size";
+/// The statement whose commit published the snapshot, so a retried commit can find it.
+pub(crate) const COMMIT_ID: &str = "sail.commit-id";
 
 /// Summary fields maintained by Sail rather than by individual writes.
-pub(crate) const RESERVED_SNAPSHOT_PROPERTIES: [&str; 27] = [
+pub(crate) const RESERVED_SNAPSHOT_PROPERTIES: [&str; 28] = [
     OPERATION,
     REPLACE_PARTITIONS,
     SOURCE_SNAPSHOT_ID,
@@ -62,6 +64,7 @@ pub(crate) const RESERVED_SNAPSHOT_PROPERTIES: [&str; 27] = [
     REMOVED_DVS,
     REMOVED_FILES_SIZE,
     TOTAL_FILES_SIZE,
+    COMMIT_ID,
 ];
 
 pub(crate) fn validate_snapshot_properties(

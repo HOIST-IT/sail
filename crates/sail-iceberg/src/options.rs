@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
+use chrono::{DateTime, NaiveDateTime};
 use datafusion::catalog::Session;
 use datafusion::prelude::SessionConfig;
 use sail_common_datafusion::datasource::OptionLayer;
@@ -11,11 +12,105 @@ pub(crate) use sail_data_source::options::{
 };
 
 use crate::error::{DataSourceError, DataSourceResult};
+use crate::spec::snapshots::MAIN_BRANCH;
 use crate::spec::snapshots::summary::validate_snapshot_properties;
 
 const SNAPSHOT_PROPERTY_PREFIX: &str = "snapshot-property.";
 /// Iceberg's Spark runtime reads this prefix as `SparkSQLProperties.SNAPSHOT_PROPERTY_PREFIX`.
 const SESSION_SNAPSHOT_PROPERTY_PREFIX: &str = "spark.sql.iceberg.snapshot-property.";
+/// The session setting behind the `expected-snapshot-id` write option. A row-level command
+/// takes no write options, so this is how it gets one.
+pub(crate) const SESSION_EXPECTED_SNAPSHOT_ID: &str = "spark.sail.iceberg.expected-snapshot-id";
+/// The session setting behind the `publish-empty-snapshot` write option.
+pub(crate) const SESSION_PUBLISH_EMPTY_SNAPSHOT: &str = "spark.sail.iceberg.publish-empty-snapshot";
+
+/// Parses a snapshot ID that a write must find current: a positive decimal integer.
+pub(crate) fn parse_expected_snapshot_id(key: &str, value: &str) -> DataSourceResult<Option<i64>> {
+    value
+        .bytes()
+        .all(|byte| byte.is_ascii_digit())
+        .then(|| value.parse::<i64>().ok())
+        .flatten()
+        .filter(|snapshot_id| *snapshot_id > 0)
+        .map(Some)
+        .ok_or_else(|| DataSourceError::InvalidOption {
+            key: key.to_string(),
+            value: value.to_string(),
+            cause: Some("an expected snapshot ID must be a positive integer".to_string()),
+        })
+}
+
+/// Like [`parse_expected_snapshot_id`], but an empty value means no expectation.
+pub(crate) fn parse_optional_expected_snapshot_id(
+    key: &str,
+    value: &str,
+) -> DataSourceResult<Option<i64>> {
+    if value.is_empty() {
+        Ok(None)
+    } else {
+        parse_expected_snapshot_id(key, value)
+    }
+}
+
+/// The commit controls set for the session: the expected snapshot ID and whether a commit
+/// that changes no data publishes an empty snapshot. An empty value counts as unset.
+fn session_commit_controls(config: &SessionConfig) -> DataSourceResult<(Option<i64>, bool)> {
+    let Some(service) = config.get_extension::<SessionConfigService>() else {
+        return Ok((None, false));
+    };
+    // The service returns exactly one value per key.
+    let mut values = service
+        .get_options(&[SESSION_EXPECTED_SNAPSHOT_ID, SESSION_PUBLISH_EMPTY_SNAPSHOT])?
+        .into_iter();
+    let (expected_snapshot_id, publish_empty_snapshot) =
+        (values.next().flatten(), values.next().flatten());
+    let expected_snapshot_id = match expected_snapshot_id.as_deref() {
+        Some(value) => parse_optional_expected_snapshot_id(SESSION_EXPECTED_SNAPSHOT_ID, value)?,
+        None => None,
+    };
+    let publish_empty_snapshot = match publish_empty_snapshot.as_deref() {
+        Some(value) if !value.is_empty() => {
+            parsers::parse_bool(SESSION_PUBLISH_EMPTY_SNAPSHOT, value)?
+        }
+        _ => false,
+    };
+    Ok((expected_snapshot_id, publish_empty_snapshot))
+}
+
+pub(crate) const IDENTIFIER_FIELDS_RELY_PROPERTY: &str = "identifier-fields.rely";
+pub(crate) const SESSION_IDENTIFIER_FIELDS_RELY: &str = "spark.sql.iceberg.identifier-fields-rely";
+pub(crate) const SESSION_IDENTIFIER_FIELDS_RELY_CAMEL: &str =
+    "spark.sql.iceberg.identifierFieldsRely";
+
+/// Matches Iceberg `SparkConfParser.BooleanConfParser` (`Boolean.parseBoolean`):
+/// only `"true"` (case-insensitive) evaluates to `true`.
+pub(crate) fn parse_lenient_bool(_key: &str, value: &str) -> DataSourceResult<bool> {
+    Ok(value.eq_ignore_ascii_case("true"))
+}
+
+/// Resolve effective `identifier-fields.rely` following Iceberg `SparkReadConf` precedence:
+/// session config (`spark.sql.iceberg.identifier-fields-rely`, camelCase fallback
+/// `spark.sql.iceberg.identifierFieldsRely`) > table property (`identifier-fields.rely`) > `false`.
+pub(crate) fn resolve_identifier_fields_rely(
+    ctx: &dyn Session,
+    table_properties: &HashMap<String, String>,
+) -> datafusion::common::Result<bool> {
+    if let Some(service) = ctx.config().get_extension::<SessionConfigService>() {
+        let values = service.get_options(&[
+            SESSION_IDENTIFIER_FIELDS_RELY,
+            SESSION_IDENTIFIER_FIELDS_RELY_CAMEL,
+        ])?;
+        if let Some(value) = values.first().and_then(|v| v.as_deref()) {
+            return Ok(value.eq_ignore_ascii_case("true"));
+        }
+        if let Some(value) = values.get(1).and_then(|v| v.as_deref()) {
+            return Ok(value.eq_ignore_ascii_case("true"));
+        }
+    }
+    Ok(table_properties
+        .get(IDENTIFIER_FIELDS_RELY_PROPERTY)
+        .is_some_and(|value| value.eq_ignore_ascii_case("true")))
+}
 
 fn is_snapshot_property_option(key: &str) -> bool {
     key.get(..SNAPSHOT_PROPERTY_PREFIX.len())
@@ -69,11 +164,45 @@ pub(crate) fn session_snapshot_properties(
     Ok(properties)
 }
 
+pub(crate) fn parse_timestamp_millis(value: &str) -> Option<i64> {
+    if let Ok(timestamp) = DateTime::parse_from_rfc3339(value) {
+        return Some(timestamp.timestamp_millis());
+    }
+    ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S%.f"]
+        .iter()
+        .find_map(|format| NaiveDateTime::parse_from_str(value, format).ok())
+        .map(|timestamp| timestamp.and_utc().timestamp_millis())
+}
+
+fn parse_timestamp_as_of(key: &str, value: &str) -> DataSourceResult<Option<i64>> {
+    parse_timestamp_millis(value)
+        .map(Some)
+        .ok_or_else(|| DataSourceError::InvalidOption {
+            key: key.to_string(),
+            value: value.to_string(),
+            cause: Some(
+                "Invalid timestamp. Expected RFC3339 or 'yyyy-MM-dd HH:mm:ss.SSS'".to_string(),
+            ),
+        })
+}
+
 pub mod r#gen {
     include!(concat!(env!("OUT_DIR"), "/options/iceberg.rs"));
 }
 
 impl r#gen::IcebergReadOptions {
+    pub(crate) fn has_snapshot_selector(&self) -> bool {
+        self.snapshot_id.is_some()
+            || self.version_as_of.is_some()
+            || self.timestamp_as_of.is_some()
+            || self.tag.is_some()
+            || self.use_ref.is_some()
+            || self
+                .branch
+                .as_deref()
+                .is_some_and(|name| name != MAIN_BRANCH)
+    }
+
     pub(crate) fn resolve_option_layers(options: Vec<OptionLayer>) -> DataSourceResult<Self> {
         validate_snapshot_selectors(&options)?;
         let mut partial = r#gen::IcebergReadPartialOptions::initialize();
@@ -90,22 +219,47 @@ impl ResolveOptions for r#gen::IcebergReadOptions {
     }
 }
 
+pub(crate) fn snapshot_selector(lowercase_key: &str) -> Option<&'static str> {
+    match lowercase_key {
+        "versionasof" | "version_as_of" => Some("versionAsOf"),
+        "snapshotid" | "snapshot_id" | "snapshot-id" => Some("snapshotId"),
+        "timestampasof" | "timestamp_as_of" => Some("timestampAsOf"),
+        "as-of-timestamp" => Some("as-of-timestamp"),
+        "ref" | "use_ref" | "iceberg.ref" => Some("ref"),
+        "branch" => Some("branch"),
+        "tag" => Some("tag"),
+        _ => None,
+    }
+}
+
 // Validate before merging so that contradictory aliases cannot overwrite one another.
 fn validate_snapshot_selectors(options: &[OptionLayer]) -> DataSourceResult<()> {
     let mut selected: Option<(&str, &str)> = None;
+    let mut start = None;
+    let mut end = None;
     for layer in options {
         let OptionLayer::OptionList { items } = layer else {
             continue;
         };
         for (key, value) in items {
-            let selector = match key.to_ascii_lowercase().as_str() {
-                "versionasof" | "version_as_of" => "versionAsOf",
-                "snapshotid" | "snapshot_id" | "snapshot-id" => "snapshotId",
-                "timestampasof" | "timestamp_as_of" => "timestampAsOf",
-                "ref" | "use_ref" | "iceberg.ref" => "ref",
-                "branch" => "branch",
-                "tag" => "tag",
-                _ => continue,
+            let lowercase_key = key.to_ascii_lowercase();
+            if matches!(lowercase_key.as_str(), "start-timestamp" | "end-timestamp") {
+                return Err(DataSourceError::InvalidOption {
+                    key: key.clone(),
+                    value: value.clone(),
+                    cause: Some(
+                        "Only changelog scans support 'start-timestamp' and 'end-timestamp'"
+                            .to_string(),
+                    ),
+                });
+            }
+            let (slot, selector) = match lowercase_key.as_str() {
+                "start-snapshot-id" => (&mut start, "start-snapshot-id"),
+                "end-snapshot-id" => (&mut end, "end-snapshot-id"),
+                _ => match snapshot_selector(&lowercase_key) {
+                    Some(selector) => (&mut selected, selector),
+                    None => continue,
+                },
             };
             if value.trim().is_empty() {
                 return Err(DataSourceError::InvalidOption {
@@ -114,7 +268,7 @@ fn validate_snapshot_selectors(options: &[OptionLayer]) -> DataSourceResult<()> 
                     cause: Some("Iceberg snapshot selector must not be empty".to_string()),
                 });
             }
-            if let Some((previous, previous_value)) = selected
+            if let Some((previous, previous_value)) = *slot
                 && (previous != selector || previous_value != value)
             {
                 return Err(DataSourceError::InvalidOption {
@@ -126,8 +280,25 @@ fn validate_snapshot_selectors(options: &[OptionLayer]) -> DataSourceResult<()> 
                     )),
                 });
             }
-            selected = Some((selector, value));
+            *slot = Some((selector, value));
         }
+    }
+    if let Some((key, value)) = start.or(end) {
+        // A version may name a branch. Resolve it against the table before rejecting time travel.
+        let cause = if selected
+            .is_some_and(|(selector, _)| !matches!(selector, "branch" | "versionAsOf"))
+        {
+            "Cannot use time travel in incremental scan"
+        } else if start.is_none() {
+            "Cannot set only `end-snapshot-id` for incremental scans. Please, set `start-snapshot-id` too."
+        } else {
+            return Ok(());
+        };
+        return Err(DataSourceError::InvalidOption {
+            key: key.to_string(),
+            value: value.to_string(),
+            cause: Some(cause.to_string()),
+        });
     }
     Ok(())
 }
@@ -139,6 +310,10 @@ impl ResolveOptions for r#gen::IcebergWriteOptions {
         let mut snapshot_properties = session_snapshot_properties(ctx.config())?;
         snapshot_properties.extend(snapshot_properties_from_options(&options)?);
         partial.snapshot_properties = Some(snapshot_properties);
+        // Like the snapshot properties, the session commit controls are the lowest layer.
+        let (expected_snapshot_id, publish_empty_snapshot) = session_commit_controls(ctx.config())?;
+        partial.caller_expected_snapshot_id = Some(expected_snapshot_id);
+        partial.publish_empty_snapshot = Some(publish_empty_snapshot);
         let mut selected_branch: Option<String> = None;
         for layer in options {
             if let OptionLayer::OptionList { items } = &layer {
@@ -201,7 +376,13 @@ mod tests {
 
     impl SessionConfigProvider for Provider {
         fn get_options(&self, keys: &[&str]) -> datafusion_common::Result<Vec<Option<String>>> {
-            Ok(vec![None; keys.len()])
+            if self.fail {
+                return Err(DataFusionError::Plan("provider failed".to_string()));
+            }
+            Ok(keys
+                .iter()
+                .map(|key| self.options.get(*key).cloned())
+                .collect())
         }
 
         fn get_options_with_prefix(
@@ -230,6 +411,97 @@ mod tests {
         SessionStateBuilder::new()
             .with_config(SessionConfig::new().with_extension(Arc::new(service)))
             .build()
+    }
+
+    fn settings_state(settings: &[(&str, &str)]) -> SessionState {
+        let options = settings
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect();
+        let service = SessionConfigService::new(Arc::new(Provider {
+            options,
+            fail: false,
+        }));
+        SessionStateBuilder::new()
+            .with_config(SessionConfig::new().with_extension(Arc::new(service)))
+            .build()
+    }
+
+    fn resolve_expected_snapshot_id(
+        settings: &[(&str, &str)],
+        option: Option<&str>,
+    ) -> DataSourceResult<Option<i64>> {
+        let items = option
+            .map(|value| vec![("Expected-Snapshot-Id".to_string(), value.to_string())])
+            .unwrap_or_default();
+        r#gen::IcebergWriteOptions::resolve(
+            &settings_state(settings),
+            vec![OptionLayer::OptionList { items }],
+        )
+        .map(|options| options.caller_expected_snapshot_id)
+    }
+
+    #[test]
+    fn expected_snapshot_id_write_option_overrides_the_session() -> DataSourceResult<()> {
+        let session = [(SESSION_EXPECTED_SNAPSHOT_ID, "7")];
+        assert_eq!(resolve_expected_snapshot_id(&[], None)?, None);
+        assert_eq!(resolve_expected_snapshot_id(&[], Some("9"))?, Some(9));
+        assert_eq!(resolve_expected_snapshot_id(&session, None)?, Some(7));
+        assert_eq!(resolve_expected_snapshot_id(&session, Some("9"))?, Some(9));
+        // An empty session value counts as unset, like an unset key.
+        let empty = [(SESSION_EXPECTED_SNAPSHOT_ID, "")];
+        assert_eq!(resolve_expected_snapshot_id(&empty, None)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn expected_snapshot_id_must_be_a_positive_integer() {
+        for value in ["", "0", "-1", "+1", " 1", "1.0", "x", "9223372036854775808"] {
+            let result = resolve_expected_snapshot_id(&[], Some(value));
+            assert!(
+                matches!(&result, Err(DataSourceError::InvalidOption { key, .. })
+                    if key == "Expected-Snapshot-Id"),
+                "{value:?}: {result:?}"
+            );
+        }
+        for value in ["0", "-1", " 1", "x"] {
+            let result =
+                resolve_expected_snapshot_id(&[(SESSION_EXPECTED_SNAPSHOT_ID, value)], None);
+            assert!(
+                matches!(&result, Err(DataSourceError::InvalidOption { key, .. })
+                    if key == SESSION_EXPECTED_SNAPSHOT_ID),
+                "{value:?}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn publish_empty_snapshot_write_option_overrides_the_session() -> DataSourceResult<()> {
+        let resolve = |settings: &[(&str, &str)], option: Option<&str>| {
+            let items = option
+                .map(|value| vec![("Publish-Empty-Snapshot".to_string(), value.to_string())])
+                .unwrap_or_default();
+            r#gen::IcebergWriteOptions::resolve(
+                &settings_state(settings),
+                vec![OptionLayer::OptionList { items }],
+            )
+            .map(|options| options.publish_empty_snapshot)
+        };
+        let session = [(SESSION_PUBLISH_EMPTY_SNAPSHOT, "true")];
+        assert!(!resolve(&[], None)?);
+        assert!(resolve(&[], Some("true"))?);
+        assert!(resolve(&session, None)?);
+        assert!(!resolve(&session, Some("false"))?);
+        assert!(!resolve(&[(SESSION_PUBLISH_EMPTY_SNAPSHOT, "")], None)?);
+        assert!(matches!(
+            resolve(&[], Some("maybe")),
+            Err(DataSourceError::InvalidOption { .. })
+        ));
+        assert!(matches!(
+            resolve(&[(SESSION_PUBLISH_EMPTY_SNAPSHOT, "maybe")], None),
+            Err(DataSourceError::InvalidOption { .. })
+        ));
+        Ok(())
     }
 
     #[test]
@@ -337,5 +609,108 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn incremental_bounds_reject_time_travel_selectors_and_allow_version_as_of()
+    -> DataSourceResult<()> {
+        for items in [
+            vec![
+                ("start-snapshot-id".into(), "1".into()),
+                ("as-of-timestamp".into(), "1000".into()),
+            ],
+            vec![
+                ("end-snapshot-id".into(), "2".into()),
+                ("snapshot-id".into(), "1".into()),
+            ],
+            vec![
+                ("start-snapshot-id".into(), "1".into()),
+                ("tag".into(), "frozen".into()),
+            ],
+        ] {
+            let result =
+                r#gen::IcebergReadOptions::resolve_option_layers(vec![OptionLayer::OptionList {
+                    items,
+                }]);
+            assert!(
+                matches!(
+                    &result,
+                    Err(DataSourceError::InvalidOption { cause: Some(cause), .. })
+                        if cause == "Cannot use time travel in incremental scan"
+                ),
+                "unexpected result: {result:?}"
+            );
+        }
+
+        let named =
+            r#gen::IcebergReadOptions::resolve_option_layers(vec![OptionLayer::OptionList {
+                items: vec![
+                    ("start-snapshot-id".into(), "1".into()),
+                    ("versionAsOf".into(), "audit".into()),
+                ],
+            }])?;
+        assert_eq!(named.start_snapshot_id, Some(1));
+        assert_eq!(named.version_as_of.as_deref(), Some("audit"));
+
+        let plain =
+            r#gen::IcebergReadOptions::resolve_option_layers(vec![OptionLayer::OptionList {
+                items: vec![("versionAsOf".into(), "audit".into())],
+            }])?;
+        assert_eq!(plain.start_snapshot_id, None);
+        Ok(())
+    }
+
+    #[test]
+    fn identifier_fields_rely_precedence_and_lenient_booleans() -> datafusion::common::Result<()> {
+        let state_with = |entries: &[(&str, &str)]| {
+            let options = entries
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect();
+            let service = SessionConfigService::new(Arc::new(Provider {
+                options,
+                fail: false,
+            }));
+            SessionStateBuilder::new()
+                .with_config(SessionConfig::new().with_extension(Arc::new(service)))
+                .build()
+        };
+
+        let mut table_props = HashMap::new();
+        let empty_state = state_with(&[]);
+        assert!(!resolve_identifier_fields_rely(&empty_state, &table_props)?);
+
+        table_props.insert(IDENTIFIER_FIELDS_RELY_PROPERTY.into(), "TRUE".into());
+        assert!(resolve_identifier_fields_rely(&empty_state, &table_props)?);
+
+        table_props.insert(IDENTIFIER_FIELDS_RELY_PROPERTY.into(), "notabool".into());
+        assert!(!resolve_identifier_fields_rely(&empty_state, &table_props)?);
+
+        // Session config overrides table property (both false and true, kebab > camelCase).
+        table_props.insert(IDENTIFIER_FIELDS_RELY_PROPERTY.into(), "true".into());
+        assert!(resolve_identifier_fields_rely(&empty_state, &table_props)?);
+
+        assert!(!resolve_identifier_fields_rely(
+            &state_with(&[(SESSION_IDENTIFIER_FIELDS_RELY_CAMEL, "false")]),
+            &table_props,
+        )?);
+        assert!(resolve_identifier_fields_rely(
+            &state_with(&[
+                (SESSION_IDENTIFIER_FIELDS_RELY_CAMEL, "false"),
+                (SESSION_IDENTIFIER_FIELDS_RELY, "true"),
+            ]),
+            &table_props,
+        )?);
+        assert!(!resolve_identifier_fields_rely(
+            &state_with(&[(SESSION_IDENTIFIER_FIELDS_RELY, "notabool")]),
+            &table_props,
+        )?);
+
+        table_props.clear();
+        assert!(resolve_identifier_fields_rely(
+            &state_with(&[(SESSION_IDENTIFIER_FIELDS_RELY_CAMEL, "true")]),
+            &table_props,
+        )?);
+        Ok(())
     }
 }
