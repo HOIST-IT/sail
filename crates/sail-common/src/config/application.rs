@@ -1024,6 +1024,11 @@ pub enum CatalogType {
         signing_name: Option<String>,
         #[serde(default)]
         vended_credentials: bool,
+        /// Path to a PEM file with the root certificates that vouch for the server.
+        /// Sail then trusts these alone, in place of the default ones, and
+        /// `uri` must be an HTTPS URI. The file is read when the catalog is created.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        ca_file: Option<String>,
         #[serde(flatten)]
         cache: CatalogCacheConfig,
     },

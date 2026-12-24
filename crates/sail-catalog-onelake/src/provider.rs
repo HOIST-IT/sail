@@ -123,6 +123,7 @@ impl OneLakeCatalogProvider {
                         properties,
                         sigv4: None,
                         vended_credentials,
+                        ca_file: None,
                     },
                 )?)
             }

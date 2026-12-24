@@ -67,6 +67,7 @@ pub fn create_catalog_manager(
                     signing_region,
                     signing_name,
                     vended_credentials,
+                    ca_file,
                     cache,
                 } => {
                     let mut properties = HashMap::new();
@@ -124,6 +125,7 @@ pub fn create_catalog_manager(
                                     properties,
                                     sigv4,
                                     vended_credentials: *vended_credentials,
+                                    ca_file: ca_file.clone(),
                                 },
                             )
                         },

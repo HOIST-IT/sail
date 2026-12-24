@@ -383,6 +383,9 @@ pub struct IcebergRestCatalogOptions {
     pub properties: HashMap<String, String>,
     pub sigv4: Option<SigV4Options>,
     pub vended_credentials: bool,
+    /// Path to a PEM file with the only root certificates to trust for the server,
+    /// in place of the default ones. Read once, when the provider is created.
+    pub ca_file: Option<String>,
 }
 
 impl fmt::Debug for IcebergRestCatalogOptions {
@@ -392,6 +395,7 @@ impl fmt::Debug for IcebergRestCatalogOptions {
             .field("properties", &RedactedProperties(&self.properties))
             .field("sigv4", &self.sigv4)
             .field("vended_credentials", &self.vended_credentials)
+            .field("ca_file", &self.ca_file)
             .finish()
     }
 }
@@ -410,10 +414,7 @@ pub struct IcebergRestCatalogProvider {
 
 impl IcebergRestCatalogProvider {
     pub fn new(name: String, options: IcebergRestCatalogOptions) -> CatalogResult<Self> {
-        let http_client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| CatalogError::External(format!("failed to build HTTP client: {e}")))?;
+        let http_client = Self::http_client(&options)?;
         Ok(Self {
             name,
             options,
@@ -424,6 +425,50 @@ impl IcebergRestCatalogProvider {
             stage_create_unsupported: AtomicBool::new(false),
             table_s3_defaults: TableS3DefaultsCache::default(),
         })
+    }
+
+    /// Builds the client that every request to the server goes through.
+    ///
+    /// No redirect is followed. A server configured over HTTPS is never called over HTTP,
+    /// since each request carries the credentials and the server's own configuration can
+    /// name another address.
+    fn http_client(options: &IcebergRestCatalogOptions) -> CatalogResult<reqwest::Client> {
+        let uri = CatalogConfig::from_single_layer(Cow::Borrowed(&options.properties))
+            .uri()
+            .and_then(|uri| url::Url::parse(&uri).ok());
+        let https = uri.is_some_and(|uri| uri.scheme() == "https");
+        let mut builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .https_only(https);
+        if let Some(ca_file) = &options.ca_file {
+            if !https {
+                return Err(CatalogError::InvalidArgument(format!(
+                    "Iceberg REST catalog property '{REST_CATALOG_PROP_URI}' must be an HTTPS URI when a CA file is set"
+                )));
+            }
+            builder = builder.tls_built_in_root_certs(false);
+            for certificate in Self::root_certificates(ca_file)? {
+                builder = builder.add_root_certificate(certificate);
+            }
+        }
+        builder
+            .build()
+            .map_err(|e| CatalogError::External(format!("failed to build HTTP client: {e}")))
+    }
+
+    fn root_certificates(ca_file: &str) -> CatalogResult<Vec<reqwest::Certificate>> {
+        let pem = std::fs::read(ca_file).map_err(|e| {
+            CatalogError::External(format!("failed to read CA file '{ca_file}': {e}"))
+        })?;
+        let certificates = reqwest::Certificate::from_pem_bundle(&pem).map_err(|e| {
+            CatalogError::InvalidArgument(format!("CA file '{ca_file}' is not valid PEM: {e}"))
+        })?;
+        if certificates.is_empty() {
+            return Err(CatalogError::InvalidArgument(format!(
+                "CA file '{ca_file}' holds no certificate"
+            )));
+        }
+        Ok(certificates)
     }
 
     async fn configuration(
@@ -4015,6 +4060,11 @@ mod tests {
         TableLifecycle,
     };
     use tempfile::TempDir;
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio_rustls::TlsAcceptor;
+    use tokio_rustls::rustls::pki_types::pem::PemObject;
+    use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    use tokio_rustls::rustls::{ServerConfig, crypto};
     use wiremock::matchers::{
         header, header_exists, header_regex, method, path, query_param, query_param_is_missing,
     };
@@ -4245,6 +4295,7 @@ mod tests {
             properties,
             sigv4: None,
             vended_credentials,
+            ca_file: None,
         }
     }
 
@@ -8204,6 +8255,7 @@ mod tests {
                 properties,
                 sigv4: None,
                 vended_credentials: false,
+                ca_file: None,
             },
         )
         .unwrap();
@@ -8245,6 +8297,7 @@ mod tests {
                 properties,
                 sigv4: None,
                 vended_credentials: false,
+                ca_file: None,
             },
         )
         .unwrap();
@@ -8286,6 +8339,7 @@ mod tests {
                 properties,
                 sigv4: Some(sigv4.clone()),
                 vended_credentials: false,
+                ca_file: None,
             },
         )
         .unwrap();
@@ -8331,6 +8385,7 @@ mod tests {
                 properties,
                 sigv4: Some(sigv4.clone()),
                 vended_credentials: false,
+                ca_file: None,
             },
         )
         .unwrap();
@@ -8372,6 +8427,7 @@ mod tests {
                 properties,
                 sigv4: Some(sigv4.clone()),
                 vended_credentials: false,
+                ca_file: None,
             },
         )
         .unwrap();
@@ -8529,6 +8585,7 @@ mod tests {
             properties: props,
             sigv4: None,
             vended_credentials: false,
+            ca_file: None,
         };
         let catalog = IcebergRestCatalogProvider::new(String::new(), options).unwrap();
 
@@ -8709,6 +8766,7 @@ mod tests {
             properties: props,
             sigv4: None,
             vended_credentials: false,
+            ca_file: None,
         };
         let catalog = IcebergRestCatalogProvider::new("rest".to_string(), options).unwrap();
 
@@ -8843,6 +8901,7 @@ mod tests {
             properties: sensitive_props.clone(),
             sigv4: None,
             vended_credentials: true,
+            ca_file: None,
         };
         let debug_config = CatalogConfig::from_single_layer(Cow::Borrowed(&sensitive_props));
 
@@ -9105,6 +9164,7 @@ mod tests {
                 properties,
                 sigv4: None,
                 vended_credentials: false,
+                ca_file: None,
             },
         )
         .unwrap();
@@ -9179,6 +9239,7 @@ mod tests {
                 properties,
                 sigv4: Some(sigv4.clone()),
                 vended_credentials: false,
+                ca_file: None,
             },
         )
         .unwrap();
@@ -9262,6 +9323,7 @@ mod tests {
                 properties: HashMap::from([(REST_CATALOG_PROP_URI.to_string(), server.uri())]),
                 sigv4: None,
                 vended_credentials: false,
+                ca_file: None,
             },
         )
         .unwrap();
@@ -9312,5 +9374,113 @@ mod tests {
         assert!(matches!(outcome, LakehouseCommitOutcome::Committed { .. }));
         assert_eq!(commit_saw_content_length.load(Ordering::SeqCst), 1);
         assert_eq!(commit_saw_chunked.load(Ordering::SeqCst), 0);
+    }
+
+    /// A certificate for `127.0.0.1` that no other root vouches for. It is its own root.
+    const LOOPBACK_CA_FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/loopback.crt");
+
+    /// Serves what `server` answers over HTTPS as well, and returns the HTTPS URI.
+    async fn serve_over_https(server: &MockServer) -> String {
+        let certificate = CertificateDer::from_pem_file(LOOPBACK_CA_FILE).unwrap();
+        let key =
+            PrivateKeyDer::from_pem_slice(include_bytes!("../tests/data/loopback.key")).unwrap();
+        #[expect(
+            clippy::allow_attributes,
+            reason = "rustls versions before 0.23.48 do not emit this deprecation"
+        )]
+        #[allow(deprecated)]
+        let provider = Arc::new(crypto::ring::default_provider());
+        let config = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate], key)
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let upstream = *server.address();
+        tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let mut client = acceptor.accept(client).await?;
+                    let mut upstream = TcpStream::connect(upstream).await?;
+                    tokio::io::copy_bidirectional(&mut client, &mut upstream).await
+                });
+            }
+        });
+        format!("https://{address}")
+    }
+
+    fn options_with_ca_file(uri: String, ca_file: Option<&str>) -> IcebergRestCatalogOptions {
+        IcebergRestCatalogOptions {
+            ca_file: ca_file.map(str::to_string),
+            ..test_options(HashMap::from([(REST_CATALOG_PROP_URI.to_string(), uri)]))
+        }
+    }
+
+    async fn mock_config(server: &MockServer, overrides: serde_json::Value) {
+        Mock::given(method("GET"))
+            .and(path("/v1/config"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "overrides": overrides,
+                "defaults": {}
+            })))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_private_root_is_trusted_only_where_the_ca_file_names_it() {
+        let server = MockServer::start().await;
+        mock_config(&server, serde_json::json!({ "warehouse": "demo" })).await;
+        let uri = serve_over_https(&server).await;
+
+        let trusting = options_with_ca_file(uri.clone(), Some(LOOPBACK_CA_FILE));
+        let catalog = IcebergRestCatalogProvider::new("rest".to_string(), trusting).unwrap();
+        let config = catalog.resolved_catalog_config().await.unwrap();
+        assert_eq!(config.warehouse().as_deref(), Some("demo"));
+
+        let public_roots = options_with_ca_file(uri, None);
+        let catalog = IcebergRestCatalogProvider::new("rest".to_string(), public_roots).unwrap();
+        assert!(catalog.resolved_catalog_config().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_server_called_over_https_cannot_move_the_client_to_http() {
+        let server = MockServer::start().await;
+        mock_config(&server, serde_json::json!({ "uri": server.uri() })).await;
+        Mock::given(path("/v1/namespaces"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "namespaces": [] })),
+            )
+            .expect(0)
+            .mount(&server)
+            .await;
+        let options = options_with_ca_file(serve_over_https(&server).await, Some(LOOPBACK_CA_FILE));
+        let catalog = IcebergRestCatalogProvider::new("rest".to_string(), options).unwrap();
+
+        assert!(catalog.list_databases(None).await.is_err());
+    }
+
+    #[test]
+    fn a_ca_file_that_vouches_for_nothing_is_refused_before_a_request() {
+        let directory = TempDir::new().unwrap();
+        let empty = directory.path().join("empty.crt");
+        std::fs::write(&empty, "").unwrap();
+        let refusal = |uri: &str, ca_file: &str| {
+            let options = options_with_ca_file(uri.to_string(), Some(ca_file));
+            IcebergRestCatalogProvider::new("rest".to_string(), options)
+                .err()
+                .unwrap()
+                .to_string()
+        };
+
+        assert!(refusal("http://catalog", LOOPBACK_CA_FILE).contains("must be an HTTPS URI"));
+        assert!(
+            refusal("https://catalog", empty.to_str().unwrap()).contains("holds no certificate")
+        );
+        assert!(refusal("https://catalog", "/nowhere/ca.crt").contains("failed to read CA file"));
     }
 }

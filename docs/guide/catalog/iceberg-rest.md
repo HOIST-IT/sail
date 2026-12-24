@@ -31,6 +31,7 @@ An Iceberg REST catalog can be configured using the following options.
 - `sigv4_enabled` (optional): Whether to sign every request with [AWS Signature Version 4](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_sigv.html) (SigV4). Use this option for Iceberg REST endpoints that verify SigV4, such as Amazon S3 Tables and RustFS. The default is `false`.
 - `signing_region` (optional): The AWS region used for signing, such as `us-east-1`. If this option is not set, Sail resolves the region from the AWS default region provider chain, such as the `AWS_REGION` environment variable or the AWS profile.
 - `signing_name` (optional): The service name used for signing. The default is `execute-api`. Use `s3tables` for Amazon S3 Tables and `s3` for RustFS.
+- `ca_file` (optional): The path to a PEM file with the root certificates that vouch for the server, such as the root of a private certificate authority. Sail then trusts these alone for this catalog, in place of the certificates it trusts by default, and `uri` must be an HTTPS URI. Sail reads the file once, when it creates the catalog, so restart Sail after the file changes. A missing file or a file without a certificate produces an error.
 
 See [Common Options](./index.md#common-options) for caching and other common options.
 
@@ -43,6 +44,8 @@ Sail calls `GET /v1/config` before catalog operations. The final Iceberg REST ca
 3. Server `overrides`.
 
 Server overrides take precedence over matching values configured in Sail (except `access-delegation`, which is ignored from `/v1/config` when `vended_credentials=false`). For example, if the REST server returns `namespace-separator` in `overrides`, Sail uses that value to encode multipart namespaces even when `namespace_separator` is configured locally. Configuring `namespace_separator` in Sail does not configure the REST server. The server must already decode the same separator, usually by advertising it from `/v1/config`.
+
+When `uri` is an HTTPS URI, Sail never calls the server over HTTP. A request fails if the server returns an HTTP `uri` in `overrides`, since each request carries the credentials. Sail follows no redirect of the server.
 
 ## Examples
 
@@ -80,6 +83,12 @@ This example reads a bearer token from a file, such as a kubelet-projected servi
 
 ```bash
 export SAIL_CATALOG__LIST='[{type="iceberg-rest", name="sail", uri="https://catalog.example.com", warehouse="s3://data/warehouse", bearer_access_token_file="/var/run/secrets/tokens/catalog-token"}]'
+```
+
+This example trusts a private certificate authority.
+
+```bash
+export SAIL_CATALOG__LIST='[{type="iceberg-rest", name="sail", uri="https://catalog.internal:8443/catalog", bearer_access_token_file="/var/run/secrets/tokens/catalog-token", ca_file="/etc/internal-ca/ca.crt"}]'
 ```
 
 This example uses HTTP Basic authentication.
