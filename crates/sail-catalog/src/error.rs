@@ -60,6 +60,12 @@ pub enum CatalogError {
     Unauthorized(String),
     #[error("forbidden: {0}")]
     Forbidden(String),
+    /// The catalog restricts what may be read from the table, and the restrictions cannot
+    /// be applied. No caller may reach the table in another way after this error. The other
+    /// variants do not say so: some callers continue without the catalog after
+    /// `NotSupported`, or with the credentials of the environment after `Forbidden`.
+    #[error("read restricted: {0}")]
+    ReadRestricted(String),
     #[error("authentication expired: {0}")]
     AuthExpired(String),
     #[error("rate limited: {0}")]

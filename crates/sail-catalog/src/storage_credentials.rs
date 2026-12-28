@@ -1051,6 +1051,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn read_restrictions_never_fall_back_to_the_credentials_of_the_environment() {
+        let reference = vec!["default".to_string(), "items".to_string()];
+        for operation in [LakehouseOperation::Read, LakehouseOperation::Write] {
+            let provider = Arc::new(TtlCatalog {
+                response: || Err(CatalogError::ReadRestricted("a row filter".to_string())),
+                requests: Mutex::new(Vec::new()),
+                vended_credentials: true,
+            });
+            let (ctx, _, vended) = test_session(Arc::clone(&provider));
+            let mut resolved = test_resolved_table();
+            resolved.execution.operation = operation;
+            let error = install_table_storage_credentials(
+                &ctx,
+                &reference,
+                &resolved,
+                TableStorageCredentialsUpdate::FetchOnDemand,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(error, CatalogError::ReadRestricted(_)),
+                "{operation:?}: {error:?}"
+            );
+            assert_eq!(provider.requests.lock().unwrap().len(), 1, "{operation:?}");
+            assert_eq!(vended.routes_version(), 0, "{operation:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn eviction_releases_table_bindings_without_routes() {
         let provider = Arc::new(TtlCatalog {
             response: || Ok(None),

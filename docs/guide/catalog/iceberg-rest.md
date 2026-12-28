@@ -115,6 +115,14 @@ This example enables vended storage credentials (which defaults `access_delegati
 export SAIL_CATALOG__LIST='[{type="iceberg-rest", name="sail", uri="https://catalog.example.com", vended_credentials=true}]'
 ```
 
+## Read Restrictions
+
+An Iceberg REST catalog can return [read restrictions](https://iceberg.apache.org/rest-catalog-spec/) with a table, such as a row filter or a column mask that every reader must apply. Sail does not apply read restrictions. It refuses to read or write a table that has them. The error names the table and the restrictions. This also holds for a temporary view that was created before the catalog restricted the table.
+
+`DROP TABLE` and `ALTER TABLE ... RENAME TO` do not read the table, so the catalog decides whether they are allowed. If the catalog restricts a table that a `CREATE TABLE` statement has just created, the statement fails, but the table stays in the catalog.
+
+Sail does not ask the catalog when a query reads files by path, such as ``SELECT * FROM parquet.`s3://bucket/table/data` ``, so it cannot refuse such a query. Restrict access to the storage location of the table as well.
+
 ## Table DDL
 
 See the [Iceberg DDL support matrix](./index.md#iceberg) for supported operations.

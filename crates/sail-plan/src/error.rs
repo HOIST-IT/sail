@@ -103,6 +103,7 @@ impl From<CatalogError> for PlanError {
             }
             CatalogError::Unauthorized(message)
             | CatalogError::Forbidden(message)
+            | CatalogError::ReadRestricted(message)
             | CatalogError::AuthExpired(message)
             | CatalogError::RateLimited(message)
             | CatalogError::ResourceExhausted(message)

@@ -3314,6 +3314,16 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/StorageCredential'
+        read-restrictions:
+          # The Iceberg specification defines the fields of this object. They are left out here,
+          # so that the client keeps a field that it does not know instead of ignoring it.
+          type: object
+          description: |
+            Read restrictions for a table.
+
+            A reader that cannot apply a returned restriction must fail the query. It must not silently return raw or partial results.
+
+            A missing or empty object imposes no restrictions.
 
     ScanTasks:
       type: object

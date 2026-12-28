@@ -792,11 +792,58 @@ impl IcebergRestCatalogProvider {
                 }
                 Self::map_http_status_error(error.status(), message)
             })?;
+        Self::refuse_read_restrictions(database, table, false, &result)?;
         if self.options.vended_credentials && access_delegation.is_some() {
             self.table_s3_defaults
                 .record(database, table, result.config.as_ref());
         }
         Ok(result)
+    }
+
+    /// Refuses a table that the catalog restricts reads of. The restrictions say which rows and
+    /// which column values a reader may return, and Sail cannot apply them. Every response with
+    /// a [`crate::r#gen::LoadTableResult`] passes this check before the table is used.
+    /// `is_created` tells whether the request of the response has put the table in the catalog,
+    /// where it stays after the refusal.
+    fn refuse_read_restrictions(
+        database: &Namespace,
+        table: &str,
+        is_created: bool,
+        result: &crate::r#gen::LoadTableResult,
+    ) -> CatalogResult<()> {
+        let restrictions = match result.read_restrictions.as_ref() {
+            None => return Ok(()),
+            Some(serde_json::Value::Object(fields)) => fields
+                .iter()
+                .filter(|(name, value)| match (name.as_str(), value) {
+                    (
+                        "required-column-projections" | "required-row-filter",
+                        serde_json::Value::Null,
+                    ) => false,
+                    ("required-column-projections", serde_json::Value::Array(projections)) => {
+                        !projections.is_empty()
+                    }
+                    // An unknown field may hold a restriction, whatever its value is.
+                    _ => true,
+                })
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>(),
+            Some(_) => vec!["not an object"],
+        };
+        if restrictions.is_empty() {
+            return Ok(());
+        }
+        Err(CatalogError::ReadRestricted(format!(
+            "Table {}.{} {}cannot be used, because its catalog restricts what may be read from it and Sail cannot apply read restrictions: {}",
+            quote_namespace_if_needed(database),
+            quote_name_if_needed(table),
+            if is_created {
+                "was created, but it "
+            } else {
+                ""
+            },
+            restrictions.join(", ")
+        )))
     }
 
     fn map_not_found_error(
@@ -1224,6 +1271,7 @@ impl IcebergRestCatalogProvider {
         match response {
             Ok(response) => {
                 let result = response.inner;
+                Self::refuse_read_restrictions(database, table, true, &result)?;
                 if self.options.vended_credentials {
                     // `register_table` does not send `X-Iceberg-Access-Delegation`; clear any
                     // stale cached S3 defaults so the next delegated load repopulates them.
@@ -1799,7 +1847,10 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 let initial_credentials = self.extract_initial_credentials(config, &result)?;
                 (result, Some(session), initial_credentials)
             }
-            Err(error @ CatalogError::NotFound(_, _)) => return Err(error),
+            // A load without the header may return the table without its read restrictions.
+            Err(error @ (CatalogError::NotFound(_, _) | CatalogError::ReadRestricted(_))) => {
+                return Err(error);
+            }
             // A server may reject the access delegation header before it looks up the table,
             // so the table is loaded again without the header. A view or a missing table is
             // then reported as not found. For an existing table, the session is left out, so
@@ -1807,7 +1858,9 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             Err(error) if access_delegation.is_some() => {
                 match self.load_table_result(database, table, None).await {
                     Ok(result) => (result, None, TableStorageCredentialsUpdate::NotLoaded),
-                    Err(not_found @ CatalogError::NotFound(_, _)) => return Err(not_found),
+                    Err(
+                        refusal @ (CatalogError::NotFound(_, _) | CatalogError::ReadRestricted(_)),
+                    ) => return Err(refusal),
                     Err(_) => return Err(error),
                 }
             }
@@ -2232,10 +2285,12 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             )));
         }
 
-        if mode.ignore_if_exists()
-            && let Ok(existing) = self.get_table(database, table).await
-        {
-            return Ok((existing, TableStorageCredentialsUpdate::Unchanged));
+        if mode.ignore_if_exists() {
+            match self.get_table(database, table).await {
+                Ok(existing) => return Ok((existing, TableStorageCredentialsUpdate::Unchanged)),
+                Err(error @ CatalogError::ReadRestricted(_)) => return Err(error),
+                Err(_) => {}
+            }
         }
 
         if mode.is_replace() {
@@ -2332,6 +2387,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         let result = match response {
             Ok(response) => {
                 let result = response.inner;
+                Self::refuse_read_restrictions(database, table, true, &result)?;
                 if self.options.vended_credentials && access_delegation.is_some() {
                     self.table_s3_defaults
                         .record(database, table, result.config.as_ref());
@@ -2488,6 +2544,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                 let staged_result = match response {
                     Ok(response) => {
                         let result = response.inner;
+                        Self::refuse_read_restrictions(database, table, false, &result)?;
                         if self.options.vended_credentials && access_delegation.is_some() {
                             self.table_s3_defaults
                                 .record(database, table, result.config.as_ref());
@@ -7253,6 +7310,207 @@ mod tests {
             matches!(&err, CatalogError::Forbidden(message) if message.contains("403 Forbidden")),
             "{err:?}"
         );
+    }
+
+    fn table_response_with_read_restrictions(restrictions: serde_json::Value) -> serde_json::Value {
+        let mut response = create_table_response_with_access_session_hints();
+        response["read-restrictions"] = restrictions;
+        response
+    }
+
+    fn assert_read_restricted(error: &CatalogError, reason: &str) {
+        assert_refused(error, "cannot be used", reason);
+    }
+
+    fn assert_refused(error: &CatalogError, state: &str, reason: &str) {
+        assert!(
+            matches!(
+                error,
+                CatalogError::ReadRestricted(message)
+                    if message.starts_with(&format!("Table db1.table1 {state}"))
+                        && message.ends_with(&format!("read restrictions: {reason}"))
+            ),
+            "{reason}: {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_table_refuses_read_restrictions() {
+        let namespace = Namespace::try_from(vec!["db1".to_string()]).unwrap();
+        for (restrictions, reason) in [
+            (serde_json::json!(null), None),
+            (serde_json::json!({}), None),
+            (
+                serde_json::json!({
+                    "required-column-projections": [],
+                    "required-row-filter": null
+                }),
+                None,
+            ),
+            (
+                serde_json::json!({"required-column-projections": null}),
+                None,
+            ),
+            (
+                serde_json::json!({"required-row-filter": {"type": "true"}}),
+                Some("required-row-filter"),
+            ),
+            (
+                serde_json::json!({
+                    "required-column-projections": [{"field-id": 1, "action": "replace-with-null"}],
+                    "required-row-filter": {"type": "not-null", "term": "secret-column"}
+                }),
+                Some("required-column-projections, required-row-filter"),
+            ),
+            // A field with an unexpected value is not a missing restriction.
+            (
+                serde_json::json!({"required-column-projections": {}}),
+                Some("required-column-projections"),
+            ),
+            (
+                serde_json::json!({"required-row-filter": false}),
+                Some("required-row-filter"),
+            ),
+            // A field of a later version of the specification is not skipped.
+            (
+                serde_json::json!({"required-row-limit": null}),
+                Some("required-row-limit"),
+            ),
+            (serde_json::json!([]), Some("not an object")),
+        ] {
+            let ctx = TestContext::new(Some("test")).await;
+            ctx.mock_get_json(
+                &ctx.path("/namespaces/db1/tables/table1"),
+                table_response_with_read_restrictions(restrictions.clone()),
+            )
+            .await;
+            let result = ctx.catalog.get_table(&namespace, "table1").await;
+            match reason {
+                None => assert_eq!(result.unwrap().name, "table1", "{restrictions}"),
+                Some(reason) => assert_read_restricted(&result.unwrap_err(), reason),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn get_lakehouse_table_does_not_load_a_restricted_table_without_the_header() {
+        let ctx = TestContext::new_with_properties(
+            Some("test"),
+            HashMap::from([(
+                REST_CATALOG_PROP_ACCESS_DELEGATION.to_string(),
+                "vended-credentials".to_string(),
+            )]),
+        )
+        .await;
+        Mock::given(method("GET"))
+            .and(path(ctx.path("/namespaces/db1/tables/table1")))
+            .and(header("X-Iceberg-Access-Delegation", "vended-credentials"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                table_response_with_read_restrictions(
+                    serde_json::json!({"required-row-filter": {"type": "false"}}),
+                ),
+            ))
+            .expect(1)
+            .mount(&ctx.server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(ctx.path("/namespaces/db1/tables/table1")))
+            .and(|request: &Request| !request.headers.contains_key("X-Iceberg-Access-Delegation"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(create_table_response_with_access_session_hints()),
+            )
+            .expect(0)
+            .mount(&ctx.server)
+            .await;
+        let error = get_read_lakehouse_table(&ctx).await.unwrap_err();
+        assert_read_restricted(&error, "required-row-filter");
+    }
+
+    #[tokio::test]
+    async fn get_lakehouse_table_reports_read_restrictions_when_access_delegation_is_rejected() {
+        let ctx = rejected_access_delegation_context(
+            1,
+            ResponseTemplate::new(200).set_body_json(table_response_with_read_restrictions(
+                serde_json::json!({"required-row-filter": {"type": "false"}}),
+            )),
+        )
+        .await;
+        let error = get_read_lakehouse_table(&ctx).await.unwrap_err();
+        assert_read_restricted(&error, "required-row-filter");
+    }
+
+    #[tokio::test]
+    async fn new_tables_with_read_restrictions_are_refused() {
+        let created = "was created, but it cannot be used";
+        let namespace = Namespace::try_from(vec!["db1".to_string()]).unwrap();
+        let response = table_response_with_read_restrictions(
+            serde_json::json!({"required-row-filter": {"type": "false"}}),
+        );
+
+        let ctx = TestContext::new(Some("test")).await;
+        ctx.mock_post_json(&ctx.path("/namespaces/db1/tables"), response.clone())
+            .await;
+        let error = ctx
+            .catalog
+            .create_table(&namespace, "table1", simple_create_table_options())
+            .await
+            .unwrap_err();
+        assert_refused(&error, created, "required-row-filter");
+
+        // The table does not exist, so that it is staged as a new table.
+        Mock::given(method("GET"))
+            .and(path(ctx.path("/namespaces/db1/tables/table1")))
+            .respond_with(iceberg_error_response(404, "NoSuchTableException"))
+            .mount(&ctx.server)
+            .await;
+        let error = ctx
+            .catalog
+            .stage_table_replacement(&namespace, "table1", simple_create_table_options().into())
+            .await
+            .unwrap_err();
+        assert_read_restricted(&error, "required-row-filter");
+
+        ctx.mock_post_json(&ctx.path("/namespaces/db1/register"), response)
+            .await;
+        let mut options = simple_create_table_options();
+        options.properties = vec![(
+            "metadata_location".to_string(),
+            "s3://bucket/table/metadata/v1.metadata.json".to_string(),
+        )];
+        let error = ctx
+            .catalog
+            .create_table(&namespace, "table1", options)
+            .await
+            .unwrap_err();
+        assert_refused(&error, created, "required-row-filter");
+    }
+
+    #[tokio::test]
+    async fn create_table_if_not_exists_reports_the_restrictions_of_an_existing_table() {
+        let ctx = TestContext::new(Some("test")).await;
+        let namespace = Namespace::try_from(vec!["db1".to_string()]).unwrap();
+        ctx.mock_get_json(
+            &ctx.path("/namespaces/db1/tables/table1"),
+            table_response_with_read_restrictions(
+                serde_json::json!({"required-row-filter": {"type": "false"}}),
+            ),
+        )
+        .await;
+        Mock::given(method("POST"))
+            .and(path(ctx.path("/namespaces/db1/tables")))
+            .respond_with(iceberg_error_response(409, "AlreadyExistsException"))
+            .expect(0)
+            .mount(&ctx.server)
+            .await;
+        let mut options = simple_create_table_options();
+        options.mode = spec::CreateTableMode::CreateIfNotExists;
+        let error = ctx
+            .catalog
+            .create_table(&namespace, "table1", options)
+            .await
+            .unwrap_err();
+        assert_read_restricted(&error, "required-row-filter");
     }
 
     #[tokio::test]

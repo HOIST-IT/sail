@@ -299,6 +299,7 @@ def recording_proxy(
     config_overrides: dict[str, str] | None = None,
     *,
     reject_access_delegation: bool = False,
+    read_restrictions: dict[str, dict[str, Any]] | None = None,
     before_response: Callable[[str, str], None] | None = None,
 ) -> Iterator[tuple[str, list[tuple[str, str, Any, int, str | None]]]]:
     """Forward requests to a REST catalog and record each of them.
@@ -306,9 +307,11 @@ def recording_proxy(
     Each record is the method, the path, the JSON body, the response status, and the
     access delegation header. `config_overrides` are added to the catalog config overrides.
     If `reject_access_delegation` is set, requests with the access delegation header get
-    403 Forbidden instead of being forwarded. `before_response` is called with the method
-    and the path of each request after the catalog has answered it and before the answer
-    is sent back, so that a test can change a table between two requests of a statement.
+    403 Forbidden instead of being forwarded. `read_restrictions` maps the name of a table
+    to the read restrictions in the answer to a load of that table, and may change while the
+    proxy runs. `before_response` is called with the method and the path of each request after
+    the catalog has answered it and before the answer is sent back, so that a test can change
+    a table between two requests of a statement.
     """
     records = []
 
@@ -350,6 +353,9 @@ def recording_proxy(
                 config = response.json()
                 config.setdefault("overrides", {}).update(config_overrides)
                 content = json.dumps(config).encode()
+            table = urllib.parse.urlsplit(self.path).path.rpartition("/tables/")[2]
+            if read_restrictions and table in read_restrictions and self.command == "GET" and response.ok:
+                content = json.dumps({**response.json(), "read-restrictions": read_restrictions[table]}).encode()
             self.send_response(response.status_code)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(content)))

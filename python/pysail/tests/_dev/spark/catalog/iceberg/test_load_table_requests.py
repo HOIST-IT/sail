@@ -286,6 +286,84 @@ def test_rejected_access_delegation_is_reported_when_table_access_begins(
         spark.sql(f"DROP TABLE IF EXISTS {table}")
 
 
+# Statements that use the table `{name}`, whose reads the catalog restricts.
+RESTRICTED_STATEMENTS = [
+    "SELECT * FROM {name}",
+    "SELECT count(*) FROM {name}",
+    "SELECT * FROM {name} VERSION AS OF {snapshot}",
+    "SELECT * FROM {name}.snapshots",
+    "SELECT * FROM {name}.files",
+    "SELECT * FROM {view}",
+    "SELECT id FROM {other} UNION ALL SELECT id FROM {name}",
+    "SELECT o.id FROM {other} o LEFT JOIN {name} r ON o.id = r.id",
+    "INSERT INTO {other} SELECT id FROM {name}",
+    "CREATE TABLE {other}_copy USING iceberg AS SELECT id FROM {name}",
+    "MERGE INTO {other} t USING {name} s ON t.id = s.id WHEN NOT MATCHED THEN INSERT *",
+    "MERGE INTO {name} t USING {other} s ON t.id = s.id WHEN MATCHED THEN DELETE",
+    "INSERT INTO {name} VALUES (3)",
+    "UPDATE {name} SET id = 0 WHERE id = 1",
+    "DELETE FROM {name} WHERE id = 1",
+    "TRUNCATE TABLE {name}",
+    "CREATE TABLE IF NOT EXISTS {name} (id BIGINT) USING iceberg",
+    "CREATE OR REPLACE TABLE {name} USING iceberg AS SELECT 1 AS id",
+    "ALTER TABLE {name} SET TBLPROPERTIES ('a' = 'b')",
+    "DESCRIBE TABLE {name}",
+    "CALL sail.system.rewrite_data_files('{name}')",
+]
+
+
+def test_table_with_read_restrictions_is_refused(spark, iceberg_rest_endpoint, seaweedfs_host_endpoint):
+    spark.sql(f"CREATE DATABASE IF NOT EXISTS {NAMESPACE}")
+    name = f"{NAMESPACE}.restricted"
+    names = {"name": name, "view": f"{NAMESPACE}.restricted_view", "other": f"{NAMESPACE}.unrestricted"}
+    error = (
+        rf"Table {NAMESPACE}\.restricted cannot be used, because its catalog restricts what may be read "
+        r"from it and Sail cannot apply read restrictions: required-row-filter"
+    )
+    restrictions = {}
+    try:
+        for table in (name, names["other"]):
+            spark.sql(f"CREATE TABLE {table} (id BIGINT) USING iceberg")
+            spark.sql(f"INSERT INTO {table} VALUES (1), (2)")
+        spark.sql(f"CREATE VIEW {names['view']} AS SELECT id FROM {name}")
+        (snapshot,) = spark.sql(f"SELECT snapshot_id FROM {name}.snapshots").collect()
+        with (
+            recording_proxy(iceberg_rest_endpoint, read_restrictions=restrictions) as catalog,
+            _server(catalog, seaweedfs_host_endpoint) as server,
+            spark_session_factory(server.remote) as sessions,
+        ):
+            session = sessions.create()
+            # A session that has read the table gets no answer from what it kept.
+            loaded = session.table(name)
+            assert [row.id for row in loaded.orderBy("id").collect()] == [1, 2]
+            loaded.createOrReplaceTempView("restricted_later")
+
+            restrictions["restricted"] = {"required-row-filter": {"type": "eq", "term": "id", "value": 1}}
+            for statement in [*RESTRICTED_STATEMENTS, "SELECT * FROM restricted_later"]:
+                sql = statement.format(snapshot=snapshot.snapshot_id, **names)
+                with pytest.raises(Exception, match=error):
+                    session.sql(sql).collect()
+            with pytest.raises(Exception, match=error):
+                loaded.collect()
+            # No row of the other table arrives before the error.
+            both = session.table(names["other"]).union(session.table(name))
+            with pytest.raises(Exception, match=error):
+                next(both.toLocalIterator())
+
+            # The other tables of the namespace are not affected.
+            assert "restricted" in [row.tableName for row in session.sql(f"SHOW TABLES IN {NAMESPACE}").collect()]
+            assert [row.id for row in session.table(names["other"]).orderBy("id").collect()] == [1, 2]
+            # The next statement reads the table again when its restrictions are gone.
+            restrictions.clear()
+            assert [row.id for row in loaded.orderBy("id").collect()] == [1, 2]
+        for table in (name, names["other"]):
+            assert [row.id for row in spark.table(table).orderBy("id").collect()] == [1, 2]
+    finally:
+        spark.sql(f"DROP VIEW IF EXISTS {names['view']}")
+        for table in (name, names["other"], f"{names['other']}_copy"):
+            spark.sql(f"DROP TABLE IF EXISTS {table}")
+
+
 def test_read_loads_a_table_once_however_its_name_is_written(spark, recording_catalog):
     _, records = recording_catalog
     spark.sql(f"CREATE DATABASE IF NOT EXISTS {NAMESPACE}")
