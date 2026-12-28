@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Debug;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -15,13 +15,18 @@ use sail_common_datafusion::session::config::SessionConfigProvider;
 use sail_plan::config::PlanConfig;
 
 use crate::config::{ConfigKeyValue, SparkRuntimeConfig};
-use crate::error::{SparkError, SparkResult, SparkThrowable};
+use crate::error::{InvalidHandle, SparkError, SparkResult, SparkThrowable};
 use crate::executor::Executor;
 use crate::spark::config::SparkConfigKey;
 use crate::streaming::{
     StreamingQuery, StreamingQueryAwaitHandle, StreamingQueryAwaitHandleSet, StreamingQueryId,
     StreamingQueryManager, StreamingQueryStatus,
 };
+
+/// The number of operations that a session remembers. After more operations than this, the
+/// session forgets the oldest ones. It then no longer says of any operation that it has never
+/// received it, and a second copy of a forgotten operation runs again.
+const MAX_REMEMBERED_OPERATIONS: usize = 10000;
 
 #[derive(Debug, Clone)]
 pub(crate) struct SparkSessionOptions {
@@ -242,6 +247,36 @@ impl SparkSession {
         Ok(state.config.is_modifiable(key))
     }
 
+    /// Remembers that the operation has reached the session, or returns an error when the
+    /// session remembers it already. An operation has an executor only after it is planned and
+    /// until it is interrupted or released, and some commands never have one, so a missing
+    /// executor does not mean that the operation was never received.
+    pub(crate) fn remember_operation(&self, id: &str) -> SparkResult<()> {
+        let mut state = self.state.lock()?;
+        let operations = &mut state.received_operations;
+        if !operations.ids.insert(id.to_string()) {
+            return Err(SparkError::InvalidHandle(
+                id.to_string(),
+                InvalidHandle::OperationAlreadyExists,
+            ));
+        }
+        operations.order.push_back(id.to_string());
+        if operations.order.len() > MAX_REMEMBERED_OPERATIONS
+            && let Some(oldest) = operations.order.pop_front()
+        {
+            operations.ids.remove(&oldest);
+            operations.incomplete = true;
+        }
+        Ok(())
+    }
+
+    /// Whether the operation has reached the session, or may have.
+    pub(crate) fn may_have_received_operation(&self, id: &str) -> SparkResult<bool> {
+        let state = self.state.lock()?;
+        let operations = &state.received_operations;
+        Ok(operations.incomplete || operations.ids.contains(id))
+    }
+
     pub(crate) fn add_executor(&self, executor: Executor) -> SparkResult<()> {
         let mut state = self.state.lock()?;
         let id = executor.metadata.operation_id.clone();
@@ -381,10 +416,21 @@ impl SparkSession {
     }
 }
 
+/// The last operations that have reached a session.
+#[derive(Default)]
+struct ReceivedOperations {
+    ids: HashSet<String>,
+    /// The same IDs, the oldest first.
+    order: VecDeque<String>,
+    /// Whether the session has forgotten an operation.
+    incomplete: bool,
+}
+
 struct SparkSessionState {
     config: SparkRuntimeConfig,
     native_config_keys: BTreeSet<String>,
     executors: HashMap<String, Arc<Executor>>,
+    received_operations: ReceivedOperations,
     streaming_queries: StreamingQueryManager,
 }
 
@@ -394,7 +440,58 @@ impl SparkSessionState {
             config: SparkRuntimeConfig::try_new()?,
             native_config_keys: BTreeSet::new(),
             executors: HashMap::new(),
+            received_operations: ReceivedOperations::default(),
             streaming_queries: StreamingQueryManager::new(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_session() -> SparkResult<SparkSession> {
+        SparkSession::try_new(
+            "server".to_string(),
+            "session".to_string(),
+            "user".to_string(),
+            SparkSessionOptions {
+                execution_heartbeat_interval: Duration::from_secs(15),
+                parquet_binary_as_string: false,
+            },
+        )
+    }
+
+    #[test]
+    fn operation_may_have_been_received_after_too_many_operations() -> SparkResult<()> {
+        let session = test_session()?;
+        for id in 0..MAX_REMEMBERED_OPERATIONS {
+            session.remember_operation(&id.to_string())?;
+        }
+        assert!(session.may_have_received_operation("0")?);
+        assert!(!session.may_have_received_operation("lost")?);
+
+        session.remember_operation("one more")?;
+        assert!(session.may_have_received_operation("0")?);
+        assert!(session.may_have_received_operation("lost")?);
+        Ok(())
+    }
+
+    #[test]
+    fn last_operations_are_refused_a_second_time() -> SparkResult<()> {
+        let session = test_session()?;
+        for id in 0..=MAX_REMEMBERED_OPERATIONS {
+            session.remember_operation(&id.to_string())?;
+        }
+        for id in [1, MAX_REMEMBERED_OPERATIONS] {
+            assert!(matches!(
+                session.remember_operation(&id.to_string()),
+                Err(SparkError::InvalidHandle(
+                    _,
+                    InvalidHandle::OperationAlreadyExists
+                ))
+            ));
+        }
+        Ok(())
     }
 }

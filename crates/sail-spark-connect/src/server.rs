@@ -44,7 +44,7 @@ impl SparkConnectServer {
         user_context: Option<crate::spark::connect::UserContext>,
         client_observed_server_side_session_id: Option<&str>,
     ) -> Result<(SessionContext, String), Status> {
-        let session_id = validated_session_id(session_id)?;
+        let session_id = validated_handle(session_id)?;
         let user_id = user_context.map(|u| u.user_id).unwrap_or_default();
         let ctx = self
             .session_manager
@@ -215,11 +215,12 @@ async fn handle_command(
     }
 }
 
-fn validated_session_id(session_id: String) -> Result<String, SparkError> {
-    if session_id.len() == 36 && Uuid::try_parse(&session_id).is_ok() {
-        Ok(session_id)
+/// Validates the ID of a session or an operation.
+fn validated_handle(handle: String) -> Result<String, SparkError> {
+    if handle.len() == 36 && Uuid::try_parse(&handle).is_ok() {
+        Ok(handle)
     } else {
-        Err(SparkError::InvalidHandle(session_id, InvalidHandle::Format))
+        Err(SparkError::InvalidHandle(handle, InvalidHandle::Format))
     }
 }
 
@@ -249,9 +250,10 @@ impl SparkConnectService for SparkConnectServer {
         let request = request.into_inner();
         let cancellation = self.session_manager.query_cancellation();
         let metadata = ExecutorMetadata {
-            operation_id: request
-                .operation_id
-                .unwrap_or_else(|| Uuid::new_v4().to_string()),
+            operation_id: match request.operation_id {
+                Some(id) => validated_handle(id)?,
+                None => Uuid::new_v4().to_string(),
+            },
             tags: request.tags,
             reattachable: is_reattachable(&request.request_options),
         };
@@ -264,6 +266,9 @@ impl SparkConnectService for SparkConnectServer {
             ),
         )
         .await?;
+        ctx.extension::<SparkSession>()
+            .map_err(SparkError::from)?
+            .remember_operation(&metadata.operation_id)?;
         let Plan { op_type: op } = request.plan.required("plan")?;
         let op = op.required("plan op")?;
         let stream = match op {
@@ -501,6 +506,7 @@ impl SparkConnectService for SparkConnectServer {
         debug!("{request:?}");
         let cancellation = self.session_manager.query_cancellation();
         let stream = shutdown::until_shutdown(cancellation, async {
+            let operation_id = validated_handle(request.operation_id)?;
             let (ctx, _) = self
                 .resolve_session(
                     request.session_id,
@@ -508,9 +514,14 @@ impl SparkConnectService for SparkConnectServer {
                     request.client_observed_server_side_session_id.as_deref(),
                 )
                 .await?;
-            service::handle_reattach_execute(&ctx, request.operation_id, request.last_response_id)
-                .await
-                .map_err(Status::from)
+            service::handle_reattach_execute(
+                &ctx,
+                operation_id,
+                request.last_response_id,
+                request.client_observed_server_side_session_id.is_some(),
+            )
+            .await
+            .map_err(Status::from)
         })
         .await?;
         Ok(Response::new(stream.cancel_on_shutdown(cancellation)))
@@ -552,7 +563,7 @@ impl SparkConnectService for SparkConnectServer {
         if request.allow_reconnect {
             Err(SparkError::unsupported("reconnect session"))?;
         }
-        let session_id = validated_session_id(request.session_id.clone())?;
+        let session_id = validated_handle(request.session_id.clone())?;
         let user_id = request.user_context.map(|u| u.user_id).unwrap_or_default();
         let server_side_session_id = self
             .session_manager

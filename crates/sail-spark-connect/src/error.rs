@@ -63,6 +63,17 @@ pub enum SparkError {
 pub enum InvalidHandle {
     #[error("Handle must be an UUID string of the format '00112233-4455-6677-8899-aabbccddeeff'")]
     Format,
+    /// The server has no responses for the operation and cannot say that it never ran, on this
+    /// server or on one before a restart. The client reports this error.
+    #[error("The server has no responses for the operation. The operation may have run.")]
+    OperationAbandoned,
+    /// The session has already received an operation with this ID.
+    #[error("Operation already exists.")]
+    OperationAlreadyExists,
+    /// The operation belongs to this session of this server, and the session has never received
+    /// it. The client sends the operation again after this error, so no other case may use it.
+    #[error("Operation not found.")]
+    OperationNotFound,
     #[error("The existing Spark server driver instance has restarted. Please reconnect.")]
     SessionChanged,
     #[error("Session was closed.")]
@@ -345,6 +356,9 @@ impl SparkErrorClass {
         SparkErrorClass {
             name: match sub_class {
                 InvalidHandle::Format => "INVALID_HANDLE.FORMAT",
+                InvalidHandle::OperationAbandoned => "INVALID_HANDLE.OPERATION_ABANDONED",
+                InvalidHandle::OperationAlreadyExists => "INVALID_HANDLE.OPERATION_ALREADY_EXISTS",
+                InvalidHandle::OperationNotFound => "INVALID_HANDLE.OPERATION_NOT_FOUND",
                 InvalidHandle::SessionChanged => "INVALID_HANDLE.SESSION_CHANGED",
                 InvalidHandle::SessionClosed => "INVALID_HANDLE.SESSION_CLOSED",
                 InvalidHandle::SessionNotFound => "INVALID_HANDLE.SESSION_NOT_FOUND",
@@ -644,6 +658,36 @@ mod tests {
         );
         let sql_state = info.metadata.get("sqlState");
         assert_eq!(sql_state.ok_or("missing sql state")?, "HY000");
+        Ok(())
+    }
+
+    #[test]
+    fn operation_errors_are_named_in_the_message() -> Result<(), String> {
+        // The client decides by the name in the message whether it sends the operation again.
+        for (sub_class, name) in [
+            (
+                InvalidHandle::OperationNotFound,
+                "INVALID_HANDLE.OPERATION_NOT_FOUND",
+            ),
+            (
+                InvalidHandle::OperationAbandoned,
+                "INVALID_HANDLE.OPERATION_ABANDONED",
+            ),
+        ] {
+            let status = Status::from(SparkError::InvalidHandle("1".to_string(), sub_class));
+            assert!(
+                status.message().starts_with(&format!("[{name}] ")),
+                "{}",
+                status.message()
+            );
+            let info = status
+                .get_details_error_info()
+                .ok_or("missing error info")?;
+            assert_eq!(
+                info.metadata.get("errorClass").map(String::as_str),
+                Some(name)
+            );
+        }
         Ok(())
     }
 
