@@ -56,6 +56,12 @@ All remote catalog providers (excluding the [Memory catalog](./memory)) support 
 
 The listing cache is automatically invalidated when a write operation (like `CREATE TABLE` or `DROP DATABASE`) is performed through Sail.
 
+## HTTPS Certificates
+
+Sail trusts the certificates of the operating system when it connects to a catalog over HTTPS. To trust other certificates, such as those of a private certificate authority, set the environment variable `SSL_CERT_FILE` to a PEM file or `SSL_CERT_DIR` to a directory of PEM files. Sail then trusts only the certificates found there.
+
+A minimal container image may have no certificates. Install them (on Debian and Ubuntu, the package `ca-certificates`), or set one of the variables.
+
 ## Support Matrix
 
 The following catalog providers are available in Sail. Table DDL capabilities are listed below.
