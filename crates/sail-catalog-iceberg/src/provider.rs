@@ -273,6 +273,12 @@ impl CatalogConfig<'_> {
             .filter(|value| !value.is_empty())
     }
 
+    fn is_https(&self) -> bool {
+        self.uri()
+            .and_then(|uri| url::Url::parse(&uri).ok())
+            .is_some_and(|uri| uri.scheme() == "https")
+    }
+
     fn warehouse(&self) -> Option<String> {
         self.properties
             .get(REST_CATALOG_PROP_WAREHOUSE)
@@ -433,10 +439,7 @@ impl IcebergRestCatalogProvider {
     /// since each request carries the credentials and the server's own configuration can
     /// name another address.
     fn http_client(options: &IcebergRestCatalogOptions) -> CatalogResult<reqwest::Client> {
-        let uri = CatalogConfig::from_single_layer(Cow::Borrowed(&options.properties))
-            .uri()
-            .and_then(|uri| url::Url::parse(&uri).ok());
-        let https = uri.is_some_and(|uri| uri.scheme() == "https");
+        let https = CatalogConfig::from_single_layer(Cow::Borrowed(&options.properties)).is_https();
         let mut builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .https_only(https);
@@ -451,9 +454,16 @@ impl IcebergRestCatalogProvider {
                 builder = builder.add_root_certificate(certificate);
             }
         }
-        builder
-            .build()
-            .map_err(|e| CatalogError::External(format!("failed to build HTTP client: {e}")))
+        builder.build().map_err(|e| {
+            let cause = std::error::Error::source(&e).map_or(String::new(), |e| format!(": {e}"));
+            CatalogError::External(match &options.ca_file {
+                // A block that is valid PEM but no certificate is only found here.
+                Some(ca_file) => {
+                    format!("failed to build HTTP client with CA file '{ca_file}': {e}{cause}")
+                }
+                None => format!("failed to build HTTP client: {e}{cause}"),
+            })
+        })
     }
 
     fn root_certificates(ca_file: &str) -> CatalogResult<Vec<reqwest::Certificate>> {
@@ -776,10 +786,17 @@ impl IcebergRestCatalogProvider {
                     })
                     .filter(|endpoints| !endpoints.is_empty());
 
-                Ok::<_, CatalogError>(CatalogConfig {
+                let resolved = CatalogConfig {
                     properties: Cow::Owned(properties),
                     endpoints,
-                })
+                };
+                if catalog_config.is_https() && !resolved.is_https() {
+                    return Err(CatalogError::External(format!(
+                        "the Iceberg REST catalog is configured with an HTTPS URI, but its server overrides '{REST_CATALOG_PROP_URI}' with '{}' in the answer to GET /v1/config",
+                        resolved.uri().unwrap_or_default()
+                    )));
+                }
+                Ok(resolved)
             })
             .await
     }
@@ -9461,7 +9478,17 @@ mod tests {
         let options = options_with_ca_file(serve_over_https(&server).await, Some(LOOPBACK_CA_FILE));
         let catalog = IcebergRestCatalogProvider::new("rest".to_string(), options).unwrap();
 
-        assert!(catalog.list_databases(None).await.is_err());
+        let error = catalog.list_databases(None).await.unwrap_err().to_string();
+        assert!(error.contains(&format!("overrides 'uri' with '{}'", server.uri())));
+    }
+
+    #[tokio::test]
+    async fn the_client_of_an_https_server_makes_no_http_request() {
+        let server = MockServer::start().await;
+        let options = options_with_ca_file("https://catalog".to_string(), None);
+        let client = IcebergRestCatalogProvider::http_client(&options).unwrap();
+
+        assert!(client.get(server.uri()).send().await.is_err());
     }
 
     #[test]
@@ -9469,6 +9496,12 @@ mod tests {
         let directory = TempDir::new().unwrap();
         let empty = directory.path().join("empty.crt");
         std::fs::write(&empty, "").unwrap();
+        let broken = directory.path().join("broken.crt");
+        std::fs::write(
+            &broken,
+            "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
         let refusal = |uri: &str, ca_file: &str| {
             let options = options_with_ca_file(uri.to_string(), Some(ca_file));
             IcebergRestCatalogProvider::new("rest".to_string(), options)
@@ -9482,5 +9515,6 @@ mod tests {
             refusal("https://catalog", empty.to_str().unwrap()).contains("holds no certificate")
         );
         assert!(refusal("https://catalog", "/nowhere/ca.crt").contains("failed to read CA file"));
+        assert!(refusal("https://catalog", broken.to_str().unwrap()).contains("broken.crt"));
     }
 }
