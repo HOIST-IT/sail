@@ -70,6 +70,11 @@ struct SnapshotCatalogProvider {
     /// Whether the catalog ratifies the commits of its managed Delta Lake tables, as Unity
     /// Catalog does.
     ratifies_delta_commits: AtomicBool,
+    /// Whether the catalog commits to its Iceberg tables as an Iceberg REST catalog does,
+    /// and gives each new table an ID.
+    commits_over_rest: AtomicBool,
+    /// The number of tables that got an ID.
+    created_tables: AtomicUsize,
     /// The latest version of each table that the catalog ratified, which is 0 by default.
     ratified_version: AtomicI64,
     /// The requests for the commits that the catalog ratified.
@@ -108,6 +113,8 @@ impl SnapshotCatalogProvider {
             session_local: false,
             on_request: Mutex::new(vec![]),
             ratifies_delta_commits: AtomicBool::new(false),
+            commits_over_rest: AtomicBool::new(false),
+            created_tables: AtomicUsize::new(0),
             ratified_version: AtomicI64::new(0),
             ratified_commit_requests: AtomicUsize::new(0),
             database_lookups: AtomicUsize::new(0),
@@ -139,6 +146,8 @@ impl CatalogProvider for SnapshotCatalogProvider {
     fn lakehouse_capabilities(&self) -> Vec<LakehouseCapability> {
         if self.ratifies_delta_commits.load(Ordering::SeqCst) {
             vec![LakehouseCapability::DeltaRatifiedCommits]
+        } else if self.commits_over_rest.load(Ordering::SeqCst) {
+            vec![LakehouseCapability::IcebergRestCommit]
         } else {
             vec![]
         }
@@ -200,8 +209,13 @@ impl CatalogProvider for SnapshotCatalogProvider {
         &self,
         database: &Namespace,
         table: &str,
-        options: CreateTableOptions,
+        mut options: CreateTableOptions,
     ) -> CatalogResult<TableStatus> {
+        if self.commits_over_rest.load(Ordering::SeqCst) {
+            let id = self.created_tables.fetch_add(1, Ordering::SeqCst);
+            let id = ("metadata.table-uuid".to_string(), id.to_string());
+            options.properties.push(id);
+        }
         self.inner.create_table(database, table, options).await
     }
 
@@ -478,6 +492,12 @@ impl DataSource for RecordingDataSource {
 
 #[async_trait]
 impl LakeSource for RecordingDataSource {
+    fn selects_table_version(&self, options: &[(String, String)]) -> bool {
+        options
+            .iter()
+            .any(|(key, _)| key.eq_ignore_ascii_case("versionAsOf"))
+    }
+
     async fn plan_row_level_operation(
         &self,
         _ctx: &dyn Session,

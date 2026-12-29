@@ -5,6 +5,9 @@
 //! When a temporary view is created, live catalog table and lakehouse path scans in its
 //! resolved `LogicalPlan` are replaced with lightweight [`ViewTableReference`] placeholders
 //! (skipping explicit time-travel and bounded change-data-feed scans, which remain pinned).
+//! A pinned scan of an Iceberg REST table is replaced as well. Its placeholder keeps the scan,
+//! and every read of the view looks up the table before it uses the scan. The read fails if the
+//! name belongs to another table by then.
 //! On every read of the view, each [`ViewTableReference`] is reloaded through the reading
 //! statement's shared catalog lookup cache and [`LakeSnapshotPins`], and the entire captured
 //! table schema is validated against Spark's `ALLOW_NEW_TOP_LEVEL_FIELDS` rules across all
@@ -26,7 +29,7 @@ use sail_catalog::error::CatalogError;
 use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::CatalogProvider;
 use sail_catalog::utils::{quote_name_if_needed, split_fqn_table};
-use sail_common_datafusion::catalog::{TableKind, TableStatus};
+use sail_common_datafusion::catalog::{CatalogTableIdentity, TableKind, TableStatus};
 use sail_common_datafusion::datasource::DataSourceRegistry;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
 use sail_common_datafusion::lakerelation::LakeRelationResolution;
@@ -40,7 +43,9 @@ use sail_function::scalar::r#struct::struct_rename::{
 use super::read::{CatalogTableRead, not_format_table_error, rename_source};
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
-use crate::resolver::state::{CatalogTableLookup, PlanResolverState, ViewDefinitionReads, arc_id};
+use crate::resolver::state::{
+    CatalogTableLookup, PlanResolverState, SharedTableSources, ViewDefinitionReads, arc_id,
+};
 use crate::shared_cte::{transform_cte_definitions_up, visit_scans};
 
 /// What a live table scan inside a temporary view reads, reloaded on every view read.
@@ -91,6 +96,8 @@ pub(in crate::resolver) struct CatalogTableOrigin {
     pub format_required: bool,
     pub options: Vec<(String, String)>,
     pub read_case_sensitive: bool,
+    /// The table whose version the scan selects, if the view keeps the scan.
+    pub pinned_table: Option<CatalogTableIdentity>,
 }
 
 impl std::fmt::Debug for CatalogTableOrigin {
@@ -106,6 +113,7 @@ impl std::fmt::Debug for CatalogTableOrigin {
             .field("format_required", &self.format_required)
             .field("options", &self.options)
             .field("read_case_sensitive", &self.read_case_sensitive)
+            .field("pinned_table", &self.pinned_table)
             .finish()
     }
 }
@@ -137,6 +145,9 @@ struct ViewTableReference {
     /// Hidden fields to request again when reloading the underlying table.
     metadata: Fields,
     origin: Arc<TableOrigin>,
+    /// The sources of a scan that selects a version of the table. They are read again as
+    /// they are, but only after the catalog has returned the table again.
+    pinned: Option<SharedTableSources>,
 }
 
 impl TableSource for ViewTableReference {
@@ -150,8 +161,10 @@ impl ViewTableReference {
         scan.source.downcast_ref::<Self>()
     }
 
+    /// Stores `scan`, which reads the first of the `sources` of its table.
     fn store(
         scan: TableScan,
+        sources: Vec<Arc<dyn TableSource>>,
         read: &crate::resolver::state::RecordedViewRead,
     ) -> datafusion_common::Result<TableScan> {
         let schema = scan.source.schema();
@@ -175,6 +188,11 @@ impl ViewTableReference {
             columns,
             origin: Arc::clone(&read.origin),
             metadata: read.metadata.clone(),
+            pinned: matches!(
+                read.origin.as_ref(),
+                TableOrigin::CatalogTable(origin) if origin.pinned_table.is_some()
+            )
+            .then_some(SharedTableSources(sources)),
         });
         TableScanBuilder::new(scan.table_name, reference)
             .with_filters(scan.filters)
@@ -353,7 +371,15 @@ impl PlanResolver<'_> {
                         )
                     })
                 {
-                    let stored = ViewTableReference::store(first_scan.clone(), read)?;
+                    let sources = union
+                        .inputs
+                        .iter()
+                        .filter_map(|input| match input.as_ref() {
+                            LogicalPlan::TableScan(scan) => Some(Arc::clone(&scan.source)),
+                            _ => None,
+                        })
+                        .collect();
+                    let stored = ViewTableReference::store(first_scan.clone(), sources, read)?;
                     return Ok(Transformed::yes(LogicalPlan::TableScan(stored)));
                 }
                 Ok(Transformed::no(LogicalPlan::Union(union)))
@@ -362,7 +388,8 @@ impl PlanResolver<'_> {
                 if let Some(read) = reads.get(&scan.source)
                     && read.group_id.is_none()
                 {
-                    let stored = ViewTableReference::store(scan, read)?;
+                    let sources = vec![Arc::clone(&scan.source)];
+                    let stored = ViewTableReference::store(scan, sources, read)?;
                     return Ok(Transformed::yes(LogicalPlan::TableScan(stored)));
                 }
                 Ok(Transformed::no(LogicalPlan::TableScan(scan)))
@@ -411,6 +438,29 @@ impl PlanResolver<'_> {
             let reference = source
                 .downcast_ref::<ViewTableReference>()
                 .ok_or_else(|| PlanError::internal("expected ViewTableReference"))?;
+            if let (Some(SharedTableSources(sources)), TableOrigin::CatalogTable(origin)) =
+                (&reference.pinned, reference.origin.as_ref())
+                && let Some(pinned_table) = &origin.pinned_table
+            {
+                let (lookup, _) = self
+                    .lookup_catalog_table_origin(origin, view, state)
+                    .await?;
+                // The kept scan reads the files of the table that had the name.
+                if !lookup.1.as_ref().is_some_and(|current| {
+                    is_same_table(pinned_table, &current.execution.table_identity)
+                }) {
+                    return Err(PlanError::AnalysisError(format!(
+                        "The table {} referenced by temporary view {} is another table now.",
+                        quote_names(&origin.name),
+                        quote_name_if_needed(&view.name),
+                    )));
+                }
+                self.record_view_reference(reference, sources, state)?;
+                let columns = reference.table.fields().len();
+                let matched = (0..columns).map(|i| (i, false)).collect();
+                bound_data.insert(key, (sources.clone(), matched));
+                continue;
+            }
             let mut sources = match reference.origin.as_ref() {
                 TableOrigin::CatalogTable(origin) => {
                     self.reload_catalog_table_origin(origin, view, state)
@@ -475,23 +525,7 @@ impl PlanResolver<'_> {
                     .collect::<PlanResult<Vec<_>>>()?,
                 None => sources,
             };
-            if let Some(reads) = state.view_definition_mut() {
-                let effective_origin = if reads.is_global() {
-                    let manager = self.ctx.extension::<CatalogManager>()?;
-                    effective_origin_for_outer_global_view(&reference.origin, &manager)?
-                } else {
-                    Arc::clone(&reference.origin)
-                };
-                let group_id = (bound_sources.len() > 1).then(|| reads.next_group_id());
-                for bound in &bound_sources {
-                    reads.record_table_origin(
-                        bound,
-                        Arc::clone(&effective_origin),
-                        group_id,
-                        reference.metadata.clone(),
-                    );
-                }
-            }
+            self.record_view_reference(reference, &bound_sources, state)?;
             bound_data.insert(key, (bound_sources, matched));
         }
 
@@ -538,12 +572,43 @@ impl PlanResolver<'_> {
         result
     }
 
-    async fn reload_catalog_table_origin(
+    /// Records the origin of the `sources` of `reference` when the view is read in the
+    /// definition of another temporary view.
+    fn record_view_reference(
         &self,
-        origin: &CatalogTableOrigin,
+        reference: &ViewTableReference,
+        sources: &[Arc<dyn TableSource>],
+        state: &mut PlanResolverState,
+    ) -> PlanResult<()> {
+        let Some(reads) = state.view_definition_mut() else {
+            return Ok(());
+        };
+        let effective_origin = if reads.is_global() {
+            let manager = self.ctx.extension::<CatalogManager>()?;
+            effective_origin_for_outer_global_view(&reference.origin, &manager)?
+        } else {
+            Arc::clone(&reference.origin)
+        };
+        let group_id = (sources.len() > 1).then(|| reads.next_group_id());
+        for source in sources {
+            reads.record_table_origin(
+                source,
+                Arc::clone(&effective_origin),
+                group_id,
+                reference.metadata.clone(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Looks up the table that a temporary view references. Returns the catalog as well
+    /// if it belongs to another session.
+    async fn lookup_catalog_table_origin<'a>(
+        &self,
+        origin: &'a CatalogTableOrigin,
         view: &TableStatus,
         state: &mut PlanResolverState,
-    ) -> PlanResult<Vec<Arc<dyn TableSource>>> {
+    ) -> PlanResult<(CatalogTableLookup, Option<&'a Arc<dyn CatalogProvider>>)> {
         let manager = self.ctx.extension::<CatalogManager>()?;
         // For GlobalTemporaryView over a session-local catalog (e.g. MemoryCatalogProvider):
         // if read in the same session, go through `manager` to share the outer statement's
@@ -578,8 +643,7 @@ impl PlanResolver<'_> {
             }
             Err(error) => return Err(error.into()),
         };
-        let (status, resolved) = lookup.as_ref();
-        let TableKind::Table { format, .. } = &status.kind else {
+        let TableKind::Table { format, .. } = &lookup.0.kind else {
             return Err(PlanError::AnalysisError(format!(
                 "The table {} referenced by temporary view {} is no longer a table.",
                 quote_names(&origin.name),
@@ -592,6 +656,22 @@ impl PlanResolver<'_> {
                 &origin.format,
             ));
         }
+        Ok((lookup, other_session_catalog))
+    }
+
+    async fn reload_catalog_table_origin(
+        &self,
+        origin: &CatalogTableOrigin,
+        view: &TableStatus,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<Vec<Arc<dyn TableSource>>> {
+        let (lookup, other_session_catalog) = self
+            .lookup_catalog_table_origin(origin, view, state)
+            .await?;
+        let (status, resolved) = lookup.as_ref();
+        let TableKind::Table { format, .. } = &status.kind else {
+            return Err(PlanError::internal("temporary view reference to a view"));
+        };
         let lake_relation = match &origin.lake_relation {
             Some(name) => {
                 let relation = self
@@ -647,6 +727,15 @@ impl PlanResolver<'_> {
     }
 }
 
+/// Whether two identities are of one table. The ID decides, because it stays when the table moves.
+/// Without an ID on both sides everything known has to be the same.
+fn is_same_table(pinned: &CatalogTableIdentity, current: &CatalogTableIdentity) -> bool {
+    match (&pinned.table_id, &current.table_id) {
+        (Some(pinned), Some(current)) => pinned == current,
+        _ => pinned == current,
+    }
+}
+
 fn effective_origin_for_outer_global_view(
     origin: &Arc<TableOrigin>,
     manager: &CatalogManager,
@@ -664,6 +753,7 @@ fn effective_origin_for_outer_global_view(
             format_required: cat.format_required,
             options: cat.options.clone(),
             read_case_sensitive: cat.read_case_sensitive,
+            pinned_table: cat.pinned_table.clone(),
         })));
     }
     Ok(Arc::clone(origin))
@@ -1105,6 +1195,27 @@ mod tests {
 
     fn union_type(ids: Vec<i8>, fields: Vec<Field>, mode: UnionMode) -> PlanResult<DataType> {
         Ok(DataType::Union(UnionFields::try_new(ids, fields)?, mode))
+    }
+
+    #[test]
+    fn test_is_same_table() {
+        let identity = |id: Option<&str>, uri: &str| CatalogTableIdentity {
+            table_id: id.map(ToString::to_string),
+            table_uri: Some(uri.to_string()),
+        };
+        let pinned = identity(Some("1"), "s3://bucket/a");
+        assert!(is_same_table(
+            &pinned,
+            &identity(Some("1"), "s3://bucket/b")
+        ));
+        assert!(!is_same_table(
+            &pinned,
+            &identity(Some("2"), "s3://bucket/a")
+        ));
+        assert!(!is_same_table(&pinned, &identity(None, "s3://bucket/a")));
+        let pinned = identity(None, "s3://bucket/a");
+        assert!(is_same_table(&pinned, &identity(None, "s3://bucket/a")));
+        assert!(!is_same_table(&pinned, &identity(None, "s3://bucket/b")));
     }
 
     fn dummy_view() -> TableStatus {

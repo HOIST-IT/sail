@@ -672,6 +672,73 @@ async fn temporary_view_of_a_missing_table_is_not_found() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn test_temporary_view_of_a_fixed_version_needs_its_rest_table() -> Result<(), String> {
+    run_on_large_stack(temporary_view_of_a_fixed_version_needs_its_rest_table)
+}
+
+async fn temporary_view_of_a_fixed_version_needs_its_rest_table() -> TestResult {
+    let fixture = Fixture::try_new(&[]).await?;
+    fixture
+        .catalog
+        .commits_over_rest
+        .store(true, Ordering::SeqCst);
+    fixture.create_table(&["r"], &["k", "v"]).await?;
+    fixture
+        .create_table_at(&["dup"], &["k", "k"], "memory:///dup")
+        .await?;
+    for sql in [
+        "CREATE TEMPORARY VIEW old AS SELECT * FROM r VERSION AS OF 1",
+        "CREATE TEMPORARY VIEW old_nested AS SELECT v FROM old WHERE k > 0",
+        "CREATE GLOBAL TEMPORARY VIEW old AS SELECT * FROM r VERSION AS OF 1",
+        "CREATE GLOBAL TEMPORARY VIEW old_nested AS SELECT v FROM global_temp.old",
+        "CREATE TEMPORARY VIEW old_dup (a, b) AS SELECT * FROM dup VERSION AS OF 1",
+    ] {
+        fixture.execute(sql).await?;
+    }
+    fixture
+        .create_data_frame_view(
+            "old_data_frame",
+            false,
+            read_table(&["r"], &[("versionAsOf", "1")]),
+        )
+        .await?;
+    let views = [
+        "old",
+        "old_nested",
+        "global_temp.old",
+        "global_temp.old_nested",
+        "old_data_frame",
+    ];
+    for view in views {
+        let sql = format!("SELECT * FROM {view}");
+        fixture.resolve(&sql).await?.assert_loads(1, 0, &sql);
+        fixture.execute(&sql).await?;
+    }
+    let sql = "SELECT b, a FROM old_dup";
+    fixture.resolve(sql).await?.assert_loads(1, 0, sql);
+    fixture.execute(sql).await?;
+
+    fixture.drop_table(&["r"]).await?;
+    for view in views {
+        let resolution = fixture.resolve(&format!("SELECT * FROM {view}")).await?;
+        let error = resolution.error.ok_or("missing error")?;
+        assert!(
+            error.contains("[TABLE_OR_VIEW_NOT_FOUND]")
+                && error.contains("referenced by temporary view"),
+            "{view}: {error}"
+        );
+    }
+    // The same name and location belong to another table.
+    fixture.create_table(&["r"], &["k", "v"]).await?;
+    for view in views {
+        let resolution = fixture.resolve(&format!("SELECT * FROM {view}")).await?;
+        let error = resolution.error.ok_or("missing error")?;
+        assert!(error.contains("is another table now"), "{view}: {error}");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_replaced_and_dropped_temporary_views() -> TestResult {
     let fixture = Fixture::try_new(&["CREATE DATABASE other"]).await?;

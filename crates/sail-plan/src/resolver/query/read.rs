@@ -20,7 +20,7 @@ use sail_catalog::manager::CatalogManager;
 use sail_catalog::provider::CatalogProvider;
 use sail_common::spec;
 use sail_common_datafusion::catalog::{
-    LakehouseOperation, TableColumnStatus, TableKind, TableStatus,
+    LakehouseOperation, MetadataPointerAuthority, TableColumnStatus, TableKind, TableStatus,
 };
 use sail_common_datafusion::datasource::{DataSourceRegistry, OptionLayer, SourceInfo};
 use sail_common_datafusion::extension::SessionExtensionAccessor;
@@ -390,7 +390,16 @@ impl PlanResolver<'_> {
                             Some(source) => source.selects_table_version(&options),
                             None => has_time_travel_option(&options),
                         };
-                    if is_pinned_version {
+                    // An Iceberg REST catalog can restrict the reads of a table at any time.
+                    let pinned_table = resolved
+                        .as_ref()
+                        .map(|resolved| &resolved.execution)
+                        .filter(|execution| {
+                            is_pinned_version
+                                && execution.pointer == MetadataPointerAuthority::IcebergRest
+                        })
+                        .map(|execution| execution.table_identity.clone());
+                    if is_pinned_version && pinned_table.is_none() {
                         None
                     } else {
                         let fqn = match resolved {
@@ -422,6 +431,7 @@ impl PlanResolver<'_> {
                             format_required: required_format.is_some(),
                             options: options.clone(),
                             read_case_sensitive: self.config.case_sensitive,
+                            pinned_table,
                         }))
                     }
                 } else {

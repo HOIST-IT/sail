@@ -66,7 +66,7 @@ pub(super) struct LakePathSourceKey {
     pub read_case_sensitive: bool,
 }
 
-struct SharedTableSources(Vec<Arc<dyn TableSource>>);
+pub(super) struct SharedTableSources(pub(super) Vec<Arc<dyn TableSource>>);
 
 impl std::fmt::Debug for SharedTableSources {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -172,6 +172,7 @@ impl ViewDefinitionReads {
                         format_required,
                         options: base.options.clone(),
                         read_case_sensitive,
+                        pinned_table: base.pinned_table.clone(),
                     }));
                     existing.group_id = group_id;
                 }

@@ -337,9 +337,12 @@ def test_table_with_read_restrictions_is_refused(spark, iceberg_rest_endpoint, s
             loaded = session.table(name)
             assert [row.id for row in loaded.orderBy("id").collect()] == [1, 2]
             loaded.createOrReplaceTempView("restricted_later")
+            at_version = session.sql(f"SELECT * FROM {name} VERSION AS OF {snapshot.snapshot_id}")
+            at_version.createOrReplaceTempView("restricted_later_at_version")
+            views = ["restricted_later", "restricted_later_at_version"]
 
             restrictions["restricted"] = {"required-row-filter": {"type": "eq", "term": "id", "value": 1}}
-            for statement in [*RESTRICTED_STATEMENTS, "SELECT * FROM restricted_later"]:
+            for statement in [*RESTRICTED_STATEMENTS, *(f"SELECT * FROM {view}" for view in views)]:
                 sql = statement.format(snapshot=snapshot.snapshot_id, **names)
                 with pytest.raises(Exception, match=error):
                     session.sql(sql).collect()
@@ -355,9 +358,16 @@ def test_table_with_read_restrictions_is_refused(spark, iceberg_rest_endpoint, s
             assert [row.id for row in session.table(names["other"]).orderBy("id").collect()] == [1, 2]
             # The next statement reads the table again when its restrictions are gone.
             restrictions.clear()
-            assert [row.id for row in loaded.orderBy("id").collect()] == [1, 2]
-        for table in (name, names["other"]):
-            assert [row.id for row in spark.table(table).orderBy("id").collect()] == [1, 2]
+            for frame in (loaded, *map(session.table, views)):
+                assert [row.id for row in frame.orderBy("id").collect()] == [1, 2]
+            for table in (name, names["other"]):
+                assert [row.id for row in spark.table(table).orderBy("id").collect()] == [1, 2]
+            # Another table with the same name does not open the files of the first one.
+            spark.sql(f"DROP TABLE {name}")
+            spark.sql(f"CREATE TABLE {name} (id BIGINT) USING iceberg")
+            assert session.table(views[0]).collect() == []
+            with pytest.raises(Exception, match=r"The table \S+\.restricted\S* referenced .* is another table now"):
+                session.table(views[1]).collect()
     finally:
         spark.sql(f"DROP VIEW IF EXISTS {names['view']}")
         for table in (name, names["other"], f"{names['other']}_copy"):
