@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::TreeNode;
-use datafusion::common::{DataFusionError, Result, internal_datafusion_err, internal_err};
+use datafusion::common::{
+    DataFusionError, Result, exec_err, internal_datafusion_err, internal_err,
+};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_plan::common::spawn_buffered;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
@@ -40,7 +42,9 @@ fn explain_job_graph(
 pub struct LocalJobRunner {
     session_id: String,
     next_job_id: AtomicU64,
-    stopped: AtomicBool,
+    /// Ends the running jobs of this session. The cancellation in the session context belongs
+    /// to the server and ends the jobs of every session.
+    stopped: Arc<QueryCancellation>,
 }
 
 impl LocalJobRunner {
@@ -48,7 +52,7 @@ impl LocalJobRunner {
         Self {
             session_id,
             next_job_id: AtomicU64::new(1),
-            stopped: AtomicBool::new(false),
+            stopped: Arc::new(QueryCancellation::default()),
         }
     }
 }
@@ -80,7 +84,7 @@ impl JobRunner for LocalJobRunner {
     ) -> Result<SendableRecordBatchStream> {
         let (plan, cleanups) = extract_access_cleanups(plan)?;
         let mut cleanup_guard = TableAccessCleanupGuard::new(cleanups);
-        if self.stopped.load(Ordering::Relaxed) {
+        if self.stopped.is_cancelled() {
             return internal_err!("job runner is stopped");
         }
         let job_id = self.next_job_id.fetch_add(1, Ordering::Relaxed);
@@ -118,13 +122,18 @@ impl JobRunner for LocalJobRunner {
             spawn_buffered(input, 1)
         })
         .flatten();
+        // A write must end with its session. If it went on, it would commit after the client got
+        // an error, and a client that sends the write again would have its rows twice.
+        let output = Arc::clone(&self.stopped).cancel_stream(Box::pin(output), || {
+            exec_err!("query cancelled because the session is closed")
+        });
         let stream = Box::pin(RecordBatchStreamAdapter::new(schema, output));
         let stream = QueryCancellation::cancel_stream_on_shutdown(ctx, stream);
         Ok(AccessCleanupStream::wrap(stream, cleanup_guard.take()))
     }
 
     async fn stop(&self) {
-        self.stopped.store(true, Ordering::Relaxed);
+        self.stopped.cancel();
     }
 }
 

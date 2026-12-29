@@ -471,10 +471,184 @@ pub(crate) fn to_arrow_batch(batch: &RecordBatch) -> SparkResult<ArrowBatch> {
 #[cfg(test)]
 mod tests {
     use datafusion::arrow::datatypes::Schema;
+    use datafusion::common::internal_err;
+    use datafusion::execution::TaskContext;
     use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+    use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
+    use datafusion::prelude::SessionContext;
+    use futures::TryStreamExt;
+    use pyo3::Python;
+    use sail_common::actor::ActorSystem;
+    use sail_common_datafusion::extension::SessionExtensionAccessor;
+    use sail_common_datafusion::session::job::JobService;
     use tokio::runtime::Builder;
 
     use super::*;
+    use crate::session_manager::create_spark_session_manager;
+    use crate::session_manager::tests::test_runtime;
+
+    /// Stands for a write. It waits until the test releases it, and then it commits.
+    #[derive(Debug)]
+    struct HeldWrite {
+        schema: SchemaRef,
+        gate: Mutex<Option<Gate>>,
+    }
+
+    #[derive(Debug)]
+    struct Gate {
+        started: oneshot::Sender<()>,
+        released: oneshot::Receiver<()>,
+        commit: oneshot::Sender<()>,
+    }
+
+    impl PartitionStream for HeldWrite {
+        fn schema(&self) -> &SchemaRef {
+            &self.schema
+        }
+
+        fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
+            let gate = self.gate.lock().ok().and_then(|mut gate| gate.take());
+            let schema = Arc::clone(&self.schema);
+            let output = stream::once(async move {
+                let Some(gate) = gate else {
+                    return internal_err!("the held write can run only once");
+                };
+                let _ = gate.started.send(());
+                if gate.released.await.is_ok() {
+                    let _ = gate.commit.send(());
+                }
+                Ok(RecordBatch::new_empty(schema))
+            });
+            Box::pin(RecordBatchStreamAdapter::new(
+                Arc::clone(&self.schema),
+                output,
+            ))
+        }
+    }
+
+    /// A held write that runs in a session for a client.
+    struct RunningWrite {
+        executor: Executor,
+        responses: BoxStream<'static, SparkResult<ExecutorOutput>>,
+        release: oneshot::Sender<()>,
+        /// Receives an error when the write is dropped before it commits.
+        committed: oneshot::Receiver<()>,
+    }
+
+    impl RunningWrite {
+        async fn start(context: &SessionContext) -> Result<Self, Box<dyn std::error::Error>> {
+            let (started, running) = oneshot::channel();
+            let (release, released) = oneshot::channel();
+            let (commit, committed) = oneshot::channel();
+            let schema: SchemaRef = Arc::new(Schema::empty());
+            let write = HeldWrite {
+                schema: Arc::clone(&schema),
+                gate: Mutex::new(Some(Gate {
+                    started,
+                    released,
+                    commit,
+                })),
+            };
+            let plan = StreamingTableExec::try_new(
+                schema,
+                vec![Arc::new(write)],
+                None,
+                vec![],
+                false,
+                None,
+            )?;
+            let service = context.extension::<JobService>()?;
+            let stream = service.runner().execute(context, Arc::new(plan)).await?;
+            let executor = Executor::new(
+                ExecutorMetadata {
+                    operation_id: "write".into(),
+                    tags: vec![],
+                    reattachable: true,
+                },
+                stream,
+                Duration::from_secs(60),
+                ExecutorMode::command(),
+                context.runtime_handle(),
+            );
+            let responses = executor.start()?;
+            running.await?;
+            Ok(Self {
+                executor,
+                responses,
+                release,
+                committed,
+            })
+        }
+    }
+
+    #[test]
+    fn closing_a_session_ends_its_write_and_no_other() -> Result<(), Box<dyn std::error::Error>> {
+        Python::initialize();
+        let (config, runtime) = test_runtime()?;
+        let mut system = ActorSystem::new();
+        let primary = runtime.primary().clone();
+        primary.block_on(async {
+            let manager = create_spark_session_manager(config, runtime, &mut system).await?;
+            let closed = manager
+                .get_or_create_session_context("closed".to_string(), "user".to_string())
+                .await?;
+            let closed = RunningWrite::start(&closed).await?;
+            let other = manager
+                .get_or_create_session_context("other".to_string(), "user".to_string())
+                .await?;
+            let other = RunningWrite::start(&other).await?;
+
+            // The client closes its session and leaves while the write runs.
+            drop(closed.responses);
+            manager
+                .delete_session("closed".to_string(), "user".to_string())
+                .await?;
+            let committed = tokio::time::timeout(Duration::from_secs(5), closed.committed).await?;
+            assert!(committed.is_err(), "the write must end without a commit");
+
+            other
+                .release
+                .send(())
+                .map_err(|()| "the write of the other session has ended")?;
+            tokio::time::timeout(Duration::from_secs(5), other.committed).await??;
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn write_goes_on_while_its_client_is_away() -> Result<(), Box<dyn std::error::Error>> {
+        Python::initialize();
+        let (config, runtime) = test_runtime()?;
+        let mut system = ActorSystem::new();
+        let primary = runtime.primary().clone();
+        primary.block_on(async {
+            let manager = create_spark_session_manager(config, runtime, &mut system).await?;
+            let context = manager
+                .get_or_create_session_context("away".to_string(), "user".to_string())
+                .await?;
+            let write = RunningWrite::start(&context).await?;
+
+            // The client loses its connection, and the write commits before it is back.
+            drop(write.responses);
+            write.executor.pause_if_running().await?;
+            write
+                .release
+                .send(())
+                .map_err(|()| "the write has ended with the connection")?;
+            tokio::time::timeout(Duration::from_secs(5), write.committed).await??;
+
+            let responses = write.executor.start()?.try_collect::<Vec<_>>();
+            let responses = tokio::time::timeout(Duration::from_secs(5), responses).await??;
+            assert!(matches!(
+                responses.as_slice(),
+                [ExecutorOutput {
+                    batch: ExecutorBatch::Complete,
+                    ..
+                }]
+            ));
+            Ok(())
+        })
+    }
 
     #[test]
     fn heartbeat_continues_while_compute_is_blocked() -> Result<(), Box<dyn std::error::Error>> {

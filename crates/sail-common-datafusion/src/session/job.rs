@@ -53,7 +53,7 @@ impl SessionExtension for JobService {
     }
 }
 
-/// Cancels query consumers when their server or driver shuts down.
+/// Cancels query consumers when their server, session or driver shuts down.
 #[derive(Default)]
 pub struct QueryCancellation {
     signal: CancellationToken,
@@ -62,6 +62,10 @@ pub struct QueryCancellation {
 impl QueryCancellation {
     pub fn cancel(&self) {
         self.signal.cancel();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.signal.is_cancelled()
     }
 
     pub async fn cancelled(&self) {
