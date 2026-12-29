@@ -4,6 +4,7 @@ use async_stream;
 use datafusion::prelude::SessionContext;
 use log::debug;
 use sail_common_datafusion::extension::SessionExtensionAccessor;
+use sail_session::error::SessionError;
 use sail_session::session_manager::SessionManager;
 use sail_session::shutdown;
 use tonic::codegen::tokio_stream::StreamExt;
@@ -507,18 +508,37 @@ impl SparkConnectService for SparkConnectServer {
         let cancellation = self.session_manager.query_cancellation();
         let stream = shutdown::until_shutdown(cancellation, async {
             let operation_id = validated_handle(request.operation_id)?;
-            let (ctx, _) = self
-                .resolve_session(
-                    request.session_id,
-                    request.user_context,
-                    request.client_observed_server_side_session_id.as_deref(),
-                )
-                .await?;
+            let session_id = validated_handle(request.session_id)?;
+            let user_id = request.user_context.map(|u| u.user_id).unwrap_or_default();
+            let client_observed_server_session =
+                request.client_observed_server_side_session_id.is_some();
+            let ctx = match self
+                .session_manager
+                .get_existing_session_context(session_id, user_id)
+                .await
+            {
+                // The client sends the operation again after SESSION_NOT_FOUND. The server
+                // refuses the second copy only when it names the lost server session. The first
+                // operation of a session names none, and it may have run before the server
+                // restarted.
+                Err(SessionError::NotFound(_)) if !client_observed_server_session => {
+                    return Err(SparkError::InvalidHandle(
+                        operation_id,
+                        InvalidHandle::OperationAbandoned,
+                    )
+                    .into());
+                }
+                result => result.map_err(SparkError::from)?,
+            };
+            validated_server_session_id(
+                &ctx,
+                request.client_observed_server_side_session_id.as_deref(),
+            )?;
             service::handle_reattach_execute(
                 &ctx,
                 operation_id,
                 request.last_response_id,
-                request.client_observed_server_side_session_id.is_some(),
+                client_observed_server_session,
             )
             .await
             .map_err(Status::from)

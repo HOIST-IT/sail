@@ -364,7 +364,10 @@ impl SparkErrorClass {
                 InvalidHandle::SessionNotFound => "INVALID_HANDLE.SESSION_NOT_FOUND",
             },
             message_parameters: HashMap::from([("handle", handle.to_string())]),
-            sql_state: "HY000",
+            sql_state: match sub_class {
+                InvalidHandle::SessionNotFound => "08003",
+                _ => "HY000",
+            },
         }
     }
 

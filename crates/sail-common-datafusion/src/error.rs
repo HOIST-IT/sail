@@ -27,6 +27,15 @@ impl From<ReadPathError> for DataFusionError {
     }
 }
 
+/// A write validation failure held until the planner checks for a committed retry.
+#[derive(Debug, Clone, Error, Eq, PartialEq, Hash, PartialOrd)]
+pub enum WriteValidationError {
+    #[error("{0}")]
+    Analysis(String),
+    #[error("invalid argument: {0}")]
+    InvalidArgument(String),
+}
+
 /// An error with a cause received from a remote worker.
 #[derive(Debug, Clone, Error)]
 #[error("remote error: {cause}")]
@@ -350,6 +359,15 @@ impl CommonErrorCause {
                 traceback: None,
                 failure_kind: Some(failure.kind()),
             });
+        }
+
+        if let Some(error) = error.downcast_ref::<WriteValidationError>() {
+            return match error {
+                WriteValidationError::Analysis(message) => Self::Plan(message.clone()),
+                WriteValidationError::InvalidArgument(_) => {
+                    Self::InvalidArgument(error.to_string())
+                }
+            };
         }
 
         if let Some(error) = error.downcast_ref::<ReadPathError>() {

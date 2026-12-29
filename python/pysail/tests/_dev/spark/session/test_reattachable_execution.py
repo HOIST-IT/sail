@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import json
 import threading
 import time
 import uuid
@@ -8,6 +9,8 @@ import grpc
 import pyarrow.dataset as ds
 import pyspark.sql.connect.functions as F  # noqa: N812
 import pytest
+from google.rpc.error_details_pb2 import ErrorInfo
+from grpc_status import rpc_status
 from pyspark.errors.exceptions.connect import SparkConnectGrpcException
 from pyspark.sql import SparkSession
 from pyspark.sql.connect import proto as pb
@@ -63,6 +66,70 @@ def raw_execution(spark):
             ),
             metadata=metadata,
         )
+
+
+def _assert_reattach_error(stub, request, metadata, condition, handle, sql_state):
+    with pytest.raises(grpc.RpcError) as exc:
+        list(stub.ReattachExecute(request, metadata=metadata))
+    assert exc.value.code() == grpc.StatusCode.INTERNAL
+    status = rpc_status.from_call(exc.value)
+    # PySpark checks the status message to decide whether it can retry ExecutePlan.
+    assert status.message.startswith(f"[{condition}]")
+    info = ErrorInfo()
+    assert status.details[0].Unpack(info)
+    assert info.reason == "org.apache.spark.SparkSQLException"
+    assert info.metadata["errorClass"] == condition
+    assert json.loads(info.metadata["messageParameters"]) == {"handle": handle}
+    assert info.metadata["sqlState"] == sql_state
+
+
+def test_reattach_does_not_create_a_missing_session(raw_execution):
+    stub, request, metadata = raw_execution
+    reattach = pb.ReattachExecuteRequest(
+        session_id=str(uuid.uuid4()),
+        user_context=request.user_context,
+        operation_id=request.operation_id,
+    )
+    # The client sends the operation again after SESSION_NOT_FOUND. Without a server session ID the
+    # server could not refuse that copy, although the operation may have run before a restart.
+    _assert_reattach_error(
+        stub, reattach, metadata, "INVALID_HANDLE.OPERATION_ABANDONED", request.operation_id, "HY000"
+    )
+    if not hasattr(reattach, "client_observed_server_side_session_id"):
+        return
+    reattach.client_observed_server_side_session_id = str(uuid.uuid4())
+    # A second attempt must still see a missing session.
+    for _ in range(2):
+        _assert_reattach_error(
+            stub, reattach, metadata, "INVALID_HANDLE.SESSION_NOT_FOUND", reattach.session_id, "08003"
+        )
+
+
+def test_reattach_unknown_operation(raw_execution):
+    stub, request, metadata = raw_execution
+    reattach = pb.ReattachExecuteRequest(
+        session_id=request.session_id,
+        user_context=request.user_context,
+        operation_id=request.operation_id,
+    )
+    # The client did not name the server session, so the operation may have run before a restart.
+    _assert_reattach_error(
+        stub, reattach, metadata, "INVALID_HANDLE.OPERATION_ABANDONED", request.operation_id, "HY000"
+    )
+    if not hasattr(reattach, "client_observed_server_side_session_id"):
+        return
+    version = stub.AnalyzePlan(
+        pb.AnalyzePlanRequest(
+            session_id=request.session_id,
+            user_context=request.user_context,
+            spark_version=pb.AnalyzePlanRequest.SparkVersion(),
+        ),
+        metadata=metadata,
+    )
+    reattach.client_observed_server_side_session_id = version.server_side_session_id
+    _assert_reattach_error(
+        stub, reattach, metadata, "INVALID_HANDLE.OPERATION_NOT_FOUND", request.operation_id, "HY000"
+    )
 
 
 @pytest.mark.parametrize("plan_kind", ["sql_query", "sql_command", "relation"])
@@ -122,8 +189,10 @@ def test_completed_execution_responses_can_be_replayed(spark, raw_execution, pla
             ),
             metadata=metadata,
         )
-        with pytest.raises(grpc.RpcError):
-            list(stub.ReattachExecute(reattach, metadata=metadata))
+        # The operation has run, so the client must not send it again.
+        _assert_reattach_error(
+            stub, reattach, metadata, "INVALID_HANDLE.OPERATION_ABANDONED", request.operation_id, "HY000"
+        )
     finally:
         if plan_kind == "sql_command":
             spark.sql(f"DROP VIEW IF EXISTS {view}")
@@ -283,11 +352,14 @@ def test_command_is_not_sent_again_while_it_is_planned(spark, tmp_path, monkeypa
     spark.dataSource.register(SlowDataSource)
     source = spark.read.format("slow_to_plan").load()
     monkeypatch.setattr(stub, "ExecutePlan", lose_the_first_connection)
-    with pytest.raises(SparkConnectGrpcException, match="OPERATION_ABANDONED"):
+    # The client does not retry this error. It releases the operation instead,
+    # which ends the command before it runs.
+    with pytest.raises(SparkConnectGrpcException, match="task is still preparing"):
         source.write.format("noop").mode("overwrite").save()
-    for call in calls:
-        list(call)
-    assert runs.read_text() == "run\n"
+    assert len(calls) == 1
+    with pytest.raises(grpc.RpcError, match="operation interrupted"):
+        list(calls[0])
+    assert not runs.exists()
 
 
 def test_first_command_is_not_sent_again_after_a_restart(tmp_path, monkeypatch):
@@ -363,3 +435,28 @@ def test_operation_id_must_be_a_uuid(raw_execution):
     request.plan.command.sql_command.sql = "SELECT 1 AS value"
     with pytest.raises(grpc.RpcError, match="INVALID_HANDLE.FORMAT"):
         list(stub.ExecutePlan(request, metadata=metadata))
+
+
+def test_non_reattachable_execution_is_removed_after_completion(spark, raw_execution):
+    stub, request, metadata = raw_execution
+    request.request_options.clear()
+    request.plan.root.range.CopyFrom(pb.Range(start=0, end=3, step=1, num_partitions=1))
+    responses = list(stub.ExecutePlan(request, metadata=metadata))
+    assert any(response.HasField("arrow_batch") for response in responses)
+    assert spark.interruptOperation(request.operation_id) == []
+
+
+def test_detached_timeout_is_static(remote):
+    key = "spark.connect.execute.manager.detachedTimeout"
+    with spark_session_factory(remote) as sessions:
+        spark = sessions.create()
+        default = spark.conf.get(key)
+        assert not spark.conf.isModifiable(key)
+        with pytest.raises(SparkConnectGrpcException, match="CANNOT_MODIFY_STATIC_CONFIG"):
+            spark.conf.set(key, "5s")
+        with pytest.raises(SparkConnectGrpcException, match="CANNOT_MODIFY_STATIC_CONFIG"):
+            spark.conf.unset(key)
+        with pytest.raises(SparkConnectGrpcException, match="CANNOT_MODIFY_STATIC_CONFIG"):
+            spark.sql(f"RESET {key}").collect()
+        spark.sql("RESET").collect()
+        assert spark.conf.get(key) == default
